@@ -1,5 +1,8 @@
 package com.noticedesk.api.controller;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import com.noticedesk.api.config.AppProperties;
 import com.noticedesk.api.exception.AppValidationException;
 import com.noticedesk.api.exception.ForbiddenException;
@@ -74,9 +77,9 @@ public class RoutingController {
             throw new NotFoundException("Inbox item not found: " + id);
         }
 
-        UUID noticeId = body.containsKey("notice_id") ? UUID.fromString((String) body.get("notice_id")) : null;
-        UUID clientId = body.containsKey("client_id") ? UUID.fromString((String) body.get("client_id")) : null;
-        UUID registrationId = body.containsKey("registration_id") ? UUID.fromString((String) body.get("registration_id")) : null;
+        UUID noticeId = uuidField(body, "notice_id");
+        UUID clientId = uuidField(body, "client_id");
+        UUID registrationId = uuidField(body, "registration_id");
 
         // If notice_id not supplied but client+registration are, create notice from inbox data
         if (noticeId == null && clientId != null && registrationId != null) {
@@ -89,19 +92,8 @@ public class RoutingController {
                 throw new NotFoundException("Client not found: " + clientId);
             }
 
-            // Find or create matter
-            var matterRows = jdbc.queryForList(
-                    "SELECT matter_id FROM matters WHERE client_id = :cid AND registration_id = :rid AND deleted_at IS NULL LIMIT 1",
-                    Map.of("cid", clientId, "rid", registrationId));
-            UUID matterId;
-            if (!matterRows.isEmpty()) {
-                matterId = (UUID) matterRows.get(0).get("matter_id");
-            } else {
-                matterId = jdbc.queryForObject(
-                        "INSERT INTO matters (tenant_id, client_id, registration_id) VALUES (CAST(:tid AS UUID), :cid, :rid) RETURNING matter_id",
-                        Map.of("tid", tenantId, "cid", clientId, "rid", registrationId),
-                        UUID.class);
-            }
+            // Find or create matter (law from the registration; another client's registration is a 404)
+            UUID matterId = NoticeController.findOrCreateMatter(jdbc, tenantId, clientId, registrationId);
 
             // Create notice from inbox document data
             var inboxData = jdbc.queryForList(
@@ -112,13 +104,14 @@ public class RoutingController {
             noticeId = jdbc.queryForObject(
                     """
                     INSERT INTO notices
-                        (tenant_id, matter_id, client_id, registration_id, law, ingest_channel, lifecycle_status)
-                    VALUES
-                        (CAST(:tid AS UUID), :mid, :cid, :rid, 'GST', :channel, 'issued')
+                        (tenant_id, matter_id, client_id, registration_id, law, ingest_channel, lifecycle_status,
+                         source_inbox_id)
+                    SELECT CAST(:tid AS UUID), :mid, :cid, :rid, m.law, :channel, 'issued', :inbox
+                    FROM matters m WHERE m.matter_id = :mid
                     RETURNING notice_id
                     """,
                     Map.of("tid", tenantId, "mid", matterId, "cid", clientId,
-                            "rid", registrationId, "channel", ingestChannel),
+                            "rid", registrationId, "channel", ingestChannel != null ? ingestChannel : NoticeController.DEFAULT_INGEST_CHANNEL, "inbox", id),
                     UUID.class);
 
             log.info("Notice auto-created during manual routing: notice_id={} matter_id={} inbox_id={}", noticeId, matterId, id);
@@ -138,6 +131,17 @@ public class RoutingController {
         log.info("Inbox item manually routed: inbox_id={} notice_id={} tenant={}", id, noticeId, tenantId);
 
         return Map.of("inbox_id", id, "routing_status", "manual_assignment", "notice_id", noticeId);
+    }
+
+    /** An optional id field of a JSON body: absent or null -> null; not a UUID -> 422 (was a 500). */
+    static UUID uuidField(Map<String, Object> body, String field) {
+        Object v = body != null ? body.get(field) : null;
+        if (v == null || v.toString().isBlank()) return null;
+        try {
+            return UUID.fromString(v.toString().trim());
+        } catch (IllegalArgumentException e) {
+            throw new AppValidationException(field + " is not a valid id");
+        }
     }
 
     @PostMapping("/inbox/{id}/reject")
@@ -278,11 +282,19 @@ public class RoutingController {
             throw new AppValidationException("registrationType must be GST or IT");
         }
 
+        // the firm already holds this GSTIN / PAN (unique per firm): 409, not a database error
+        if (!jdbc.queryForList(
+                "SELECT registration_id FROM client_registrations WHERE tenant_id = CAST(:tid AS uuid) AND identifier_value = :identifier",
+                Map.of("tid", tenantId, "identifier", request.identifierValue().toUpperCase())).isEmpty()) {
+            throw new com.noticedesk.api.exception.AppException(
+                    "a registration with this identifier already exists", "registration_exists", 409);
+        }
+
         UUID registrationId = jdbc.queryForObject(
                 """
                 INSERT INTO client_registrations
                     (tenant_id, client_id, registration_type, identifier_value, state_code, state_name, jurisdiction_office)
-                VALUES (:tid, :cid, :rtype, :identifier, :sc, :sn, :jo)
+                VALUES (CAST(:tid AS uuid), :cid, :rtype, :identifier, :sc, :sn, :jo)
                 RETURNING registration_id
                 """,
                 Map.of(
@@ -312,17 +324,17 @@ public class RoutingController {
 
     public record CreateClientRequest(
             String pan,
-            String legalName,
-            String tradeName,
-            String entityType,
+            @JsonProperty("legal_name") @JsonAlias("legalName") String legalName,
+            @JsonProperty("trade_name") @JsonAlias("tradeName") String tradeName,
+            @JsonProperty("entity_type") @JsonAlias("entityType") String entityType,
             String industry,
             String email,
             String phone) {}
 
     public record AddRegistrationRequest(
-            String registrationType,
-            String identifierValue,
-            String stateCode,
-            String stateName,
-            String jurisdictionOffice) {}
+            @JsonProperty("registration_type") @JsonAlias("registrationType") String registrationType,
+            @JsonProperty("identifier_value") @JsonAlias("identifierValue") String identifierValue,
+            @JsonProperty("state_code") @JsonAlias("stateCode") String stateCode,
+            @JsonProperty("state_name") @JsonAlias("stateName") String stateName,
+            @JsonProperty("jurisdiction_office") @JsonAlias("jurisdictionOffice") String jurisdictionOffice) {}
 }

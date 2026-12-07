@@ -1783,8 +1783,173 @@ model (checks, storage, golden drafts unchanged); a new layout layer (`service/l
   widths 7 / 35 / 16 / 42, no-wrap amount and No. header, fixed layout and grid). `ReplyLayoutTest`,
   `ReplyDocxExportTest` unchanged and passing.
 
+## (b51) Java backend: document metadata, document file and OCR retry routes (06-12-2026)
+
+- **Why**: the website calls three routes that only the Python backend served; the Java backend (the website's
+  default target) answered them with 404/405. Branch `base/java-default-backend`.
+- **`GET /v1/documents/{id}`** (`MatterDocumentController.getDocument`): same JSON as the Python route (document_id,
+  matter_id, filename, document_type, mime_type, size_bytes, lifecycle_stage, uploaded_at, uploaded_by_name, file_hash,
+  previewable, extracted_text (first 20,000 characters, null when empty), extracted_text_truncated). Soft-deleted rows
+  are not found.
+- **`GET /v1/documents/{id}/file`**: reads the file through `StorageService.retrieve` with the key stored on the row
+  (`documents.s3_key`), never a path from the request; inline for PDF / JPEG / PNG / text / CSV unless `?download=1`,
+  else attachment; filename reduced to letters, digits, `._-` (max 120); `nosniff` and `private, no-store`. A missing
+  stored object is a 404.
+- **`POST /v1/documents/inbox/{id}/retry-ocr`** (`DocumentController.retryOcr`): a row whose OCR is `failed` or
+  `pending` goes back to `pending` (committed first), an audit event `ocr.retried` is written, and a background run
+  reads the stored file and runs OCR, then parse + route. Every OCR run (upload or retry) now starts only by moving the
+  row from `pending` to `in_progress` in one conditional UPDATE, so two retries, or a retry racing the upload's run,
+  start one OCR run. `in_progress` / `completed` rows get 422 (as Python), unknown id 404. Response
+  `{"inbox_id", "ocr_status": "pending"}` as Python. Python allowed only `failed`; `pending` is also accepted here so a
+  row whose first run never started can be retried.
+- **Tenant scoping**: every new statement has `tenant_id = CAST(:tid AS uuid)` in addition to RLS; another tenant's id
+  is a 404.
+- Known gaps, not changed here: a row left `in_progress` by a crashed run cannot be retried; `MatterDocumentController`
+  upload / list and `DocumentOcrWorkflow` (unused) name columns no migration creates (see (b52)).
+- Tests: `DocumentEndpointsTest` (16: metadata found / spreadsheet not previewable / unknown 404 / other tenant 404;
+  file found with safe name and headers / download and non-previewable as attachment / unknown or missing object 404 /
+  other tenant 404 without a storage read; safe filename; retry failed row runs OCR once / pending row allowed / two
+  retries one run / in_progress and completed refused with nothing started / unknown 404 / other tenant 404 untouched /
+  missing stored file marks failed). The fake database answers only statements that carry the tenant filter.
+
+## (b52) Java backend: draft and document SQL use the migrated column names; a test reads the migrations (06-12-2026)
+
+- **Found** (checked against the migrations and against Postgres 16 with V1..V29 applied, V20 / V22 skipped for lack of
+  pgvector): `DraftController` read and wrote `drafts.internal_note` / `drafts.generated_by` (the columns are
+  `internal_partner_note` / `generated_by_user_id`, V15), read and copied citations from a `draft_citations` table no
+  migration creates (the table is `citations`), and the section-edit INSERT left out `content` (NOT NULL). JSONB columns
+  came back as driver objects, not JSON. The request records were camelCase while the website sends snake_case, so
+  `partner_instructions`, `include_cross_registration`, `section_num` and `body_html` were dropped (every section edit
+  was a 422). `MatterDocumentController` inserted / listed `documents.storage_key` / `file_size` (the columns are
+  `s3_key` / `size_bytes`) and checked `matters.deleted_at`, which does not exist, so upload and list always failed.
+- **Fix**: `DraftController` list / get / section edit / export use the real columns and return the Python route's JSON
+  (draft: draft_id, matter_id, version, status, tone, model_used, prompt_version, sections, citation_summary,
+  paragraph_to_source_map, internal_partner_note, edits_log, generated_at, generated_by_name, citations[] with the
+  `citations` columns; list: `{drafts, total}`; edit: `{draft_id, version, source_draft_id, changed}`, no new version
+  when nothing changed, section not in the draft 422 as Python). JSONB is selected as text and parsed. Request records
+  take snake_case (camelCase still accepted). Every draft statement also filters `tenant_id`. `MatterDocumentController`
+  upload / list use `s3_key` / `size_bytes` (list JSON key is now `size_bytes`, as the website reads), record
+  `uploaded_by_user_id`, and check the matter by tenant instead of the missing `deleted_at`.
+- **Test rig**: the suite has no database (Flyway is off in tests), so the new test reads the migration files instead:
+  `testsupport/MigrationSchema` builds tables / columns / NOT NULL-without-default columns from `CREATE TABLE` and
+  `ALTER TABLE ... ADD / DROP / RENAME / ALTER COLUMN`, and checks the SQL text in a controller source (alias.column,
+  INSERT column lists and required columns, UPDATE SET targets, plain columns of a one-table statement). Dynamic SQL is
+  skipped, not guessed.
+- Verified once by hand on the local Postgres 16 (synthetic rows, not committed): draft list / get / edit / unchanged
+  edit, document upload / list / metadata / file, inbox upload OCR, retry, second retry refused, other tenant 404.
+- Still not matching the website, not changed here: `GET /v1/matters/{id}/documents` returns a bare list (the website
+  reads `{documents, total}`); `EmailController` inserts `documents_inbox.storage_key` / `filename` / `file_size`;
+  `DocumentOcrWorkflow` (unused) selects the same missing columns; `WorkflowDispatcher.dispatchGenerateDraft` still
+  ignores tone and partner instructions and loads `drafting_v1.md`.
+- Tests: `ControllerSqlMatchesMigrationsTest` (7: the reader sees V15 / V18 / V19 columns and the NOT NULL sets of
+  `drafts` and `documents`; the checker flags `internal_note`, `generated_by`, the missing `content` and
+  `draft_citations`; it accepts correct statements; `DraftController`, `DocumentController` and
+  `MatterDocumentController` SQL names only migrated columns).
+
+## (b53) Java Flyway V30: drafts.notice_id and drafts.format_profile (port of packages/db 0023, 0024 backfill) (06-12-2026)
+
+- **V30__drafts_notice_link_format.sql** ports `packages/db/migrations/0023_drafts_notice_link_format.sql` unchanged in
+  effect: `drafts.notice_id` (FK to notices, ON DELETE SET NULL), `drafts.format_profile` with the same CHECK
+  (NULL or `full_submission` / `tabular_reconciliation` / `adjournment`), index `idx_drafts_notice`, the same backfills
+  (notice_id only on matters with exactly one notice; format_profile `full_submission` where NULL). Every step is
+  idempotent (`ADD COLUMN IF NOT EXISTS`, `DROP CONSTRAINT IF EXISTS`, `CREATE INDEX IF NOT EXISTS`).
+- **0024 vs V19**: the routing_status CHECK in `0024_inbox_rejected_status.sql` is identical to V19's (both add
+  `rejected`). V19 additionally adds `documents_inbox.routing_error` (Java only). Missing on the Java side was 0024's
+  backfill (rows rejected under the old Python behaviour: `routing_anomaly_details.rejected = true` ->
+  `routing_status = 'rejected'`); it is now in V30. Not changed: the Java reject route writes the reason into
+  `routing_error`, while the website shows `routing_anomaly_details.reason`.
+- Verified on the local Postgres 16: V30 applied twice without error, an unknown format_profile is refused by the
+  CHECK, both backfills set the expected rows.
+- Tests: `MigrationV30Test` (3: the schema reader sees both columns, the file has the idempotent forms, the CHECK
+  values, the index and the 0024 backfill; V30 is the only version 30).
+
+## (b54) Java backend: the reply format and tone the website sends are validated, stored and returned (06-12-2026)
+
+- **`POST /v1/notices/{id}/draft`** reads the website's body (`tone`, `partner_instructions`,
+  `include_cross_registration`, `format_profile`; from `apps/web/lib/api.ts` `GenerateDraftBody`, sent by
+  `components/matters/draft-tab.tsx` with the choices of `draft-options.tsx` / `regenerate-dialog.tsx`). Allowed
+  `format_profile`: `full_submission` (default), `tabular_reconciliation`, `adjournment`, the Python route's Literal and
+  the V30 CHECK. Tone: `formal` (default), `assertive`, `conciliatory` (V15 CHECK). An unknown value is a 400 before
+  any database or model call (Python answered 422 through pydantic; the brief for this step asked for 400);
+  `partner_instructions` over 4,000 characters is a 400 as in Python. The response adds `format_profile`.
+- **Stored**: `WorkflowDispatcher.dispatchGenerateDraft` writes `tone`, `notice_id`, `format_profile` and `generated_at`
+  on the new draft row (it also now casts the tenant id to uuid; the old INSERT bound it as text). A section edit
+  carries `notice_id` and `format_profile` onto the new version, as Python does.
+- **Returned**: `GET /v1/drafts/{id}` and `GET /v1/matters/{id}/drafts` include `format_profile` and `notice_id`.
+- Not done here: the one-shot prompt does not yet use the format, tone or partner instructions (step 3, (b55)).
+- Verified once on the local Postgres 16 with a stub model: generate with `adjournment` -> GET returns it, an edit keeps
+  it, the list shows it.
+- Tests: `DraftFormatProfileTest` (7: snake_case body read; each allowed format accepted and passed to the job with tone,
+  instructions and notice; unknown format 400 with nothing dispatched; unknown tone 400; absent format / empty body
+  default to `full_submission`; GET returns the stored format and notice; the dispatcher's INSERT stores format, tone and
+  notice). `ControllerSqlMatchesMigrationsTest` now also checks `WorkflowDispatcher`.
+
+## (b55) Java one-shot drafting: REGIME GUIDANCE and REPLY FORMAT blocks (port of Python regime_guidance) (06-12-2026)
+
+- **Comparison, `drafting_v4.md`**: the Java `prompts/drafting_v4.md` (284 lines, "Drafting Agent Prompt v2 (v4 System
+  Architecture)", used by `agent/DraftingAgent`, the RAG pipeline) is a different prompt from the Python
+  `apps/api/app/agents/prompts/drafting_v4.md` (335 lines, the Nov 2026 audit version with the REGIME GUIDANCE / REPLY
+  FORMAT placeholders, the regime-scoped authority rule, the s.73(8) / DRC-01A / s.155 accuracy fixes). They share
+  only the file name. The Java one-shot path (`WorkflowDispatcher.dispatchGenerateDraft`, what the website's draft
+  button runs) loads neither: it uses `prompts/drafting_v1.md` as the system prompt, which has the same 15-section
+  numbering the format profiles refer to.
+- **What the port needed**: one class and the prompt assembly, no v7 class touched, so it is done:
+  `workflow/RegimeGuidance` (`regimeForLaw`: IT / INCOME TAX / INCOME_TAX -> DIRECT, else INDIRECT;
+  `hearingProvision`: s.144B(6)(vii) r/w s.144B(7) for Income Tax, s.61 r/w s.75(4) CGST for ASMT, else s.75(4) CGST;
+  `renderRegimeGuidance`; `renderFormatProfile` with the Python text verbatim, unknown -> full submission), and
+  `WorkflowDispatcher.buildUserPrompt` adding, after the matter context, the REGIME GUIDANCE block (from the notice's
+  law and type), the REPLY FORMAT block (from the stored / requested `format_profile`, (b54)) and PARTNER INSTRUCTIONS
+  (tone and free text, which the one-shot path ignored before), under the Python v4 headings. About 140 lines of Java
+  without tests.
+- **Pending**:
+  - The canonical-authority list of the Python REGIME GUIDANCE block (from `citation_whitelist.cases_for_regime`) is not
+    ported: the case list was deliberately not copied into Java in this step. The Java block keeps the regime scope line
+    and the hearing provision only.
+  - The one-shot system prompt is still `drafting_v1.md`; it does not carry the Python v4 rules (regime-scoped authorities,
+    "the REPLY FORMAT block may override the 15-section list but sections 13 and 14 are always emitted", the legal-accuracy
+    fixes). Next step: decide whether the one-shot path should move to the Python v4 system prompt text (a prompt content
+    change, partner review), or whether the draft button should run the v7 pipeline instead.
+  - The one-shot user prompt still passes the matter context as a raw map (client name and PAN included); nothing on this
+    path is anonymised.
+- Tests: `RegimeGuidanceTest` (7: Income Tax is DIRECT with s.144B(6)(vii) / 144B(7) and never s.142(2); GST is INDIRECT
+  with s.75(4); ASMT hearing s.61 r/w s.75(4); the three profiles and an unknown one render; the user prompt carries regime,
+  format, tone and instructions without placeholders; defaults; the dispatcher sends the assembled prompt to the model).
+
+## (b56) Java backend documented as the default; CI and Makefile run the Java tests (06-12-2026)
+
+- `.github/workflows/ci.yml`: new `java` job (Temurin JDK 21, Maven cache, `mvn -q -B test` in `noticedesk-java`); the
+  `api`, `web` and `terraform` jobs are unchanged.
+- `Makefile`: `java-test` (`mvn -q test`) and `java-run` (`mvn spring-boot:run`); `ci-local` now ends with `java-test`.
+  Existing targets unchanged.
+- `README.md`: Java (port 9090) is the default and will be the only backend; Python (port 8000) is legacy, scheduled for
+  removal; Flyway migrations are the source of truth. Warning that the website must not be used with real client notices
+  yet: the draft button runs the one-shot path, not v7, and client details are not hidden on that server path.
+- `apps/web/.env.example`: the same default / legacy note and warning beside `NEXT_PUBLIC_API_BASE_URL`.
+- `packages/db/README.md`: Flyway is the source of truth; mapping of `packages/db` files to Java versions (0023 -> V30;
+  0024 -> V19 CHECK + V30 backfill; 0018 / 0021 / 0022 -> V20 / V21 / V22; 0001-0017 -> V1-V17).
+- No code change; suite unchanged at 773.
+
+## (b57) Verification of the Java-default branch (06-12-2026)
+
+- `mvn -q test` (noticedesk-java): 773 tests, 0 failures, 0 errors, 2 skipped (731 before (b51)).
+- Website: `npm install --no-audit --no-fund --workspaces --include-workspace-root`, then
+  `npm --workspace @noticedesk/web run typecheck` and `run lint`: both pass, no ESLint warnings. `run build` not run (not
+  asked for; CI runs it).
+- `bash scripts/check_sensitive_data.sh --commits 3a47eeb..HEAD`: exit 0. The pre-commit hook (`.githooks`) ran on every
+  commit of this branch.
+- Route scan: every `proxyToApi` call in `apps/web` (39, path and HTTP method) has a Java `@*Mapping` (class prefix and
+  multi-path mappings included). The same scan on `3a47eeb` reports exactly the three routes added in (b51).
+- Not covered by any automated test: the Python backend and `packages/db` tests (unchanged on this branch); a Postgres-backed
+  run of the Java controllers (done once by hand on a local Postgres 16, (b52) / (b54)).
+
 ## (c) Verification
 
+- Offline unit suite (`mvn test`): **773 tests, 0 failures, 0 errors, 2 skipped** on 06-12-2026 after (b57); website typecheck and lint pass.
+- Offline unit suite (`mvn test`): **773 tests, 0 failures, 0 errors, 2 skipped** on 06-12-2026 after (b55).
+- Offline unit suite (`mvn test`): **766 tests, 0 failures, 0 errors, 2 skipped** on 06-12-2026 after (b54).
+- Offline unit suite (`mvn test`): **757 tests, 0 failures, 0 errors, 2 skipped** on 06-12-2026 after (b53).
+- Offline unit suite (`mvn test`): **754 tests, 0 failures, 0 errors, 2 skipped** on 06-12-2026 after (b52).
+- Offline unit suite (`mvn test`): **747 tests, 0 failures, 0 errors, 2 skipped** on 06-12-2026 after (b51).
 - Offline unit suite (`mvn test`): **731 tests, 0 failures, 0 errors, 2 skipped** on 16-11-2026 after (b50).
 - Offline unit suite (`mvn test`): **729 tests, 0 failures, 0 errors, 2 skipped** on 16-11-2026 after (b49).
 - Offline unit suite (`mvn test`): **725 tests, 0 failures, 0 errors, 2 skipped** on 16-11-2026 after (b48).

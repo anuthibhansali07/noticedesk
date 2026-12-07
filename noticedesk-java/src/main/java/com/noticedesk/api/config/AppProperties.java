@@ -30,15 +30,56 @@ public class AppProperties {
     private Citation citation = new Citation();
     private Catalogue catalogue = new Catalogue();
 
-    public boolean isDevAuthAllowed() {
-        return "development".equals(environment) && "dev".equals(auth.getProvider());
+    /** Environments where development conveniences (an ephemeral signing secret, dev headers) may be used. */
+    public static final java.util.Set<String> DEV_ENVIRONMENTS = java.util.Set.of("development", "test");
+
+    public boolean isDevelopmentEnvironment() {
+        return environment != null && DEV_ENVIRONMENTS.contains(environment.trim().toLowerCase(java.util.Locale.ROOT));
     }
 
+    /**
+     * Email + password sign-in. The session is a short-lived HMAC-signed token in an HttpOnly cookie, verified
+     * on every request together with the user's credential row (revocation, disabled accounts).
+     */
     @Data
     public static class Auth {
-        private String provider = "dev";
-        private String clerkJwksUrl;
-        private String clerkIssuer;
+        /** HMAC signing secret of session tokens (env AUTH_SESSION_SECRET), at least 32 bytes. */
+        private String sessionSecret = "";
+        /** Idle lifetime of a session token; a token past half of it is re-issued on use. */
+        private Integer sessionTtlMinutes = 60;
+        /** Absolute lifetime of a sign-in: no re-issue past this many hours after the password was entered. */
+        private Integer sessionMaxHours = 12;
+        private String cookieName = "nd_session";
+        /** Secure cookie attribute; false only for local http development (refused outside development/test). */
+        private boolean cookieSecure = true;
+        private String issuer = "noticedesk-api";
+        private String audience = "noticedesk-web";
+        /** Consecutive failed passwords before the account (or an unknown email) is locked. */
+        private Integer loginMaxFailures = 5;
+        private Integer lockoutMinutes = 15;
+        /** Sign-in attempts allowed per client address per lockout window. */
+        private Integer loginMaxAttemptsPerIp = 30;
+        /** Proxy addresses whose X-Forwarded-For is believed for the client address (exact IPs). */
+        private java.util.List<String> trustedProxies = new java.util.ArrayList<>();
+        /** Minimum length of a new password. */
+        private Integer minPasswordLength = 12;
+        /**
+         * Development only: trust X-Dev-User-Id / X-Dev-Tenant-Id headers instead of a session. Off by default;
+         * the app refuses to start with it on outside ENVIRONMENT=development/test or under a production profile.
+         */
+        private boolean devHeadersEnabled = false;
+        private Bootstrap bootstrap = new Bootstrap();
+
+        /** First-admin bootstrap, read once at startup; does nothing when email or password is blank. */
+        @Data
+        public static class Bootstrap {
+            private String adminEmail = "";
+            private String adminPassword = "";
+            private String adminName = "Firm Admin";
+            /** Existing firm to add the admin to; blank = create a new firm named {@link #firmName}. */
+            private String tenantId = "";
+            private String firmName = "";
+        }
     }
 
     @Data
@@ -379,6 +420,15 @@ public class AppProperties {
     @Data
     public static class Drafting {
         private String pipeline = "rag";
+        /**
+         * The website's draft button runs the v7 pipeline. True brings back the old one-shot draft (one model call, no
+         * anonymisation, notice text cut at {@code ocrExcerptChars}); kept only as an explicit fallback, off by default.
+         */
+        private boolean legacyOneShot = false;
+        /** Hard spend cap of one draft run from the website, INR (model + IndianKanoon calls). */
+        private double maxCostInrPerDraft = 25.0;
+        /** A draft run stops after this many failed or unusable model calls in a row (an attempt and its retry). */
+        private int maxConsecutiveFailures = 2;
         private int ocrExcerptChars = 20000;
         private int maxOutputTokens = 16000;
         private int supportingDocExcerptChars = 5000;

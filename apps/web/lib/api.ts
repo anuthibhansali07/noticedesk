@@ -1,7 +1,9 @@
-// Browser-side API client. The Next.js dev session cookie is read on the
-// server only, so client components proxy through Next.js route handlers
-// (under app/api/*) rather than calling the FastAPI directly. Server
-// components fetch the API directly.
+// Browser-side API client. The session cookie is HttpOnly, so client
+// components call this app's route handlers (under app/api/*), which forward
+// the cookie to the Java backend (lib/proxy.ts). A 401 sends the user to the
+// login page (lib/auth-redirect.ts).
+
+import { redirectToLogin } from "@/lib/auth-redirect";
 
 import type {
   InboxItem,
@@ -45,6 +47,7 @@ export async function uploadDocument(
       });
     }
     xhr.onload = () => {
+      if (xhr.status === 401) redirectToLogin();
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.response as UploadResponse);
       } else {
@@ -621,6 +624,28 @@ export interface DraftSummary {
   generated_by_name: string | null;
 }
 
+// A problem a check found in the draft. "blocking" findings stop export,
+// approval and marking final until fixed in the text or overridden by an admin.
+export interface DraftFinding {
+  finding_id: string | null;
+  key: string;
+  check: string;
+  severity: "blocking" | "warning";
+  status: "open" | "closed" | "overridden";
+  message: string;
+  section_num: number | null;
+  location: string | null;
+  created_at?: string | null;
+  closed_at?: string | null;
+  closed_reason?: string | null;
+  override?: {
+    by_user_id: string | null;
+    by_name: string | null;
+    at: string | null;
+    reason: string | null;
+  } | null;
+}
+
 export interface DraftDetail extends DraftSummary {
   matter_id: string;
   sections: DraftSection[];
@@ -628,6 +653,11 @@ export interface DraftDetail extends DraftSummary {
   internal_partner_note: string | null;
   edits_log: Array<Record<string, unknown>>;
   citations: DraftCitation[];
+  findings?: DraftFinding[];
+  open_blocking_count?: number;
+  blocked?: boolean;
+  blocked_reason?: string | null;
+  can_override?: boolean;
 }
 
 export interface GenerateDraftBody {
@@ -676,6 +706,24 @@ export async function fetchDraft(id: string): Promise<DraftDetail> {
   const res = await fetch(`/api/drafts/${id}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`failed to load draft (${res.status})`);
   return (await res.json()) as DraftDetail;
+}
+
+export async function overrideDraftFinding(
+  draftId: string,
+  findingId: string,
+  reason: string,
+): Promise<void> {
+  const res = await fetch(`/api/drafts/${draftId}/findings/${findingId}/override`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason }),
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res, "override failed");
+}
+
+export async function approveDraft(draftId: string): Promise<void> {
+  const res = await fetch(`/api/drafts/${draftId}/approve`, { method: "POST" });
+  if (!res.ok) throw await apiErrorFromResponse(res, "approval failed");
 }
 
 export interface EditDraftSectionBody {

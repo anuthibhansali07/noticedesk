@@ -1,5 +1,8 @@
 package com.noticedesk.api.controller;
 
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import com.noticedesk.api.config.AppProperties;
 import com.noticedesk.api.exception.AppValidationException;
 import com.noticedesk.api.exception.NotFoundException;
@@ -39,6 +42,16 @@ public class NoticeController {
             "document_type", "due_date", "issue_date", "hearing_date", "financial_year",
             "assessment_year", "authority", "din_or_rfn", "notice_number", "issue",
             "assigned_to", "ingest_channel", "lifecycle_status");
+
+    /** Update fields whose column is not text: the JSON value (a string) is cast, or the UPDATE fails with a 500. */
+    static final Map<String, String> TYPED_FIELDS = Map.of(
+            "due_date", "date", "issue_date", "date", "hearing_date", "date", "assigned_to", "uuid");
+
+    /** ":field", cast to the column's type when it is not text. */
+    static String typedParameter(String field) {
+        String type = TYPED_FIELDS.get(field);
+        return type == null ? ":" + field : "CAST(:" + field + " AS " + type + ")";
+    }
 
     private final NamedParameterJdbcTemplate jdbc;
     private final AuditService auditService;
@@ -112,7 +125,7 @@ public class NoticeController {
         String listSql =
                 """
                 SELECT n.notice_id, n.law, n.document_type, n.due_date, n.financial_year, n.assessment_year,
-                       n.lifecycle_status, n.ingest_channel, n.din_or_rfn, n.raw_extracted_json,
+                       n.lifecycle_status, n.ingest_channel, n.din_or_rfn, n.raw_extracted_json, n.issue, n.assigned_to,
                        c.client_id, c.legal_name AS client_legal_name, c.pan AS client_pan,
                        r.registration_id, r.registration_type, r.identifier_value AS registration_identifier,
                        r.state_code AS registration_state_code, r.state_name AS registration_state_name
@@ -130,9 +143,10 @@ public class NoticeController {
         List<Map<String, Object>> items = new ArrayList<>();
         for (Map<String, Object> r : rawItems) {
             Map<String, Object> m = new HashMap<>(r);
+            // the columns (V33) first; the parsed notice's values only where the column is empty
             if (m.get("raw_extracted_json") instanceof Map<?, ?> rawMap) {
-                m.put("issue", rawMap.get("issue"));
-                m.put("assigned_to", rawMap.get("assigned_to"));
+                if (m.get("issue") == null) m.put("issue", rawMap.get("issue"));
+                if (m.get("assigned_to") == null) m.put("assigned_to", rawMap.get("assigned_to"));
             }
             items.add(m);
         }
@@ -233,6 +247,7 @@ public class NoticeController {
         if (request.registrationId() == null) {
             throw new AppValidationException("registrationId is required");
         }
+        ingestChannel(request.ingestChannel());   // an unknown channel is refused before anything is written
 
         // Verify client + registration exist
         var clientRows = jdbc.queryForList(
@@ -244,6 +259,12 @@ public class NoticeController {
 
         // Find or create matter
         UUID matterId = findOrCreateMatter(tenantId, request.clientId(), request.registrationId());
+        // notices.law must equal the matter's law (trigger trg_notice_consistency): absent -> the matter's, other -> 422
+        String matterLaw = jdbc.queryForObject("SELECT law FROM matters WHERE matter_id = :mid", Map.of("mid", matterId), String.class);
+        String law = request.law() != null && !request.law().isBlank() ? request.law().trim().toUpperCase() : matterLaw;
+        if (!law.equals(matterLaw)) {
+            throw new AppValidationException("law " + law + " does not match the registration type " + matterLaw);
+        }
 
         UUID noticeId = jdbc.queryForObject(
                 """
@@ -259,24 +280,7 @@ public class NoticeController {
                      'issued')
                 RETURNING notice_id
                 """,
-                Map.ofEntries(
-                        Map.entry("tid", tenantId),
-                        Map.entry("mid", matterId),
-                        Map.entry("cid", request.clientId()),
-                        Map.entry("rid", request.registrationId()),
-                        Map.entry("law", request.law() != null ? request.law().toUpperCase() : ""),
-                        Map.entry("dtype", request.documentType() != null ? request.documentType() : ""),
-                        Map.entry("due", request.dueDate()),
-                        Map.entry("issue_date", request.issueDate()),
-                        Map.entry("hearing", request.hearingDate()),
-                        Map.entry("fy", request.financialYear() != null ? request.financialYear() : ""),
-                        Map.entry("ay", request.assessmentYear() != null ? request.assessmentYear() : ""),
-                        Map.entry("authority", request.authority() != null ? request.authority() : ""),
-                        Map.entry("din", request.dinOrRfn() != null ? request.dinOrRfn() : ""),
-                        Map.entry("num", request.noticeNumber() != null ? request.noticeNumber() : ""),
-                        Map.entry("issue_text", request.issue() != null ? request.issue() : ""),
-                        Map.entry("assigned", request.assignedTo()),
-                        Map.entry("channel", request.ingestChannel() != null ? request.ingestChannel() : "manual")),
+                noticeParams(tenantId, matterId, law, request),
                 UUID.class);
 
         auditService.emit(tenantId, userId, "notice.created", "notices", noticeId.toString(),
@@ -288,6 +292,45 @@ public class NoticeController {
                 "notice_id", noticeId,
                 "matter_id", matterId,
                 "lifecycle_status", "issued");
+    }
+
+    /** Values of the notices.ingest_channel CHECK (V13). */
+    static final List<String> INGEST_CHANNELS = List.of("web_upload", "mobile_capture", "email", "gst_portal_gsp",
+            "it_portal_aa", "whatsapp");
+    /** A notice added on the website without a channel (the website's "Add notice" sends none). */
+    static final String DEFAULT_INGEST_CHANNEL = "web_upload";
+
+    /** The channel to store: absent -> {@link #DEFAULT_INGEST_CHANNEL}; a value outside the CHECK -> 422. */
+    static String ingestChannel(String requested) {
+        if (requested == null || requested.isBlank()) return DEFAULT_INGEST_CHANNEL;
+        String c = requested.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!INGEST_CHANNELS.contains(c)) {
+            throw new AppValidationException("ingest_channel must be one of " + String.join(", ", INGEST_CHANNELS));
+        }
+        return c;
+    }
+
+    /** Parameters of the notice INSERT; a HashMap because optional fields (dates, assignee) may be null. */
+    private static Map<String, Object> noticeParams(String tenantId, UUID matterId, String law, CreateNoticeRequest request) {
+        Map<String, Object> p = new HashMap<>();
+        p.put("tid", tenantId);
+        p.put("mid", matterId);
+        p.put("cid", request.clientId());
+        p.put("rid", request.registrationId());
+        p.put("law", law);
+        p.put("dtype", request.documentType() != null ? request.documentType() : "");
+        p.put("due", request.dueDate());
+        p.put("issue_date", request.issueDate());
+        p.put("hearing", request.hearingDate());
+        p.put("fy", request.financialYear() != null ? request.financialYear() : "");
+        p.put("ay", request.assessmentYear() != null ? request.assessmentYear() : "");
+        p.put("authority", request.authority() != null ? request.authority() : "");
+        p.put("din", request.dinOrRfn() != null ? request.dinOrRfn() : "");
+        p.put("num", request.noticeNumber() != null ? request.noticeNumber() : "");
+        p.put("issue_text", request.issue() != null ? request.issue() : "");
+        p.put("assigned", request.assignedTo());
+        p.put("channel", ingestChannel(request.ingestChannel()));
+        return p;
     }
 
     // ---- GET /v1/notices/{id} ----
@@ -309,6 +352,7 @@ public class NoticeController {
                        n.lifecycle_status, n.ingest_channel,
                        n.pan_gstin_reconciliation_status, n.parse_confidence, n.verification_status,
                        n.raw_extracted_json, n.manual_corrections_json, n.created_at, n.updated_at,
+                       n.issue, n.assigned_to,
                        c.client_id, c.legal_name AS client_legal_name, c.pan AS client_pan,
                        c.entity_type AS client_entity_type, c.industry AS client_industry,
                        r.registration_id, r.registration_type, r.identifier_value AS registration_identifier,
@@ -333,8 +377,9 @@ public class NoticeController {
                 : Map.of();
 
         Map<String, Object> noticeMap = new HashMap<>(row);
-        noticeMap.put("issue", raw.get("issue"));
-        noticeMap.put("assigned_to", raw.get("assigned_to"));
+        // the columns (V33) first; the parsed notice's values only where the column is empty
+        if (noticeMap.get("issue") == null) noticeMap.put("issue", raw.get("issue"));
+        if (noticeMap.get("assigned_to") == null) noticeMap.put("assigned_to", raw.get("assigned_to"));
 
         Map<String, Object> clientMap = Map.of(
                 "client_id", row.get("client_id").toString(),
@@ -388,8 +433,9 @@ public class NoticeController {
         for (Map.Entry<String, Object> entry : body.entrySet()) {
             String field = toSnakeCase(entry.getKey());
             if (ALLOWED_UPDATE_FIELDS.contains(field)) {
-                setClauses.add(field + " = :" + field);
-                params.put(field, entry.getValue());
+                setClauses.add(field + " = " + typedParameter(field));
+                Object value = entry.getValue();
+                params.put(field, value instanceof String str && str.isBlank() && TYPED_FIELDS.containsKey(field) ? null : value);
             }
         }
 
@@ -496,7 +542,7 @@ public class NoticeController {
                 WHERE a.entity_type = 'notices' AND a.entity_id = :nid
                 ORDER BY a.timestamp DESC
                 """,
-                Map.of("nid", id.toString()));
+                Map.of("nid", id));   // audit_logs.entity_id is a uuid: a String parameter answered 500
 
         return events.stream().map(HashMap::new).map(m -> (Map<String, Object>) m).toList();
     }
@@ -504,9 +550,27 @@ public class NoticeController {
     // ---- Helper: find or create matter ----
 
     private UUID findOrCreateMatter(String tenantId, UUID clientId, UUID registrationId) {
+        return findOrCreateMatter(jdbc, tenantId, clientId, registrationId);
+    }
+
+    /**
+     * The client's matter for the registration, created when there is none. matters.law is NOT NULL and a trigger
+     * requires it to equal the registration's type, so it is read from the registration; a registration that is not
+     * this client's (or not this firm's) is a 404.
+     */
+    static UUID findOrCreateMatter(NamedParameterJdbcTemplate jdbc, String tenantId, UUID clientId, UUID registrationId) {
+        var registration = jdbc.queryForList(
+                """
+                SELECT registration_type FROM client_registrations
+                WHERE registration_id = :rid AND client_id = :cid AND tenant_id = CAST(:tid AS uuid)
+                """,
+                Map.of("rid", registrationId, "cid", clientId, "tid", tenantId));
+        if (registration.isEmpty()) {
+            throw new NotFoundException("Registration not found for this client: " + registrationId);
+        }
         var existing = jdbc.queryForList(
-                "SELECT matter_id FROM matters WHERE client_id = :cid AND registration_id = :rid AND deleted_at IS NULL LIMIT 1",
-                Map.of("cid", clientId, "rid", registrationId));
+                "SELECT matter_id FROM matters WHERE client_id = :cid AND registration_id = :rid AND tenant_id = CAST(:tid AS uuid) LIMIT 1",
+                Map.of("cid", clientId, "rid", registrationId, "tid", tenantId));
 
         if (!existing.isEmpty()) {
             return (UUID) existing.get(0).get("matter_id");
@@ -514,11 +578,12 @@ public class NoticeController {
 
         return jdbc.queryForObject(
                 """
-                INSERT INTO matters (tenant_id, client_id, registration_id)
-                VALUES (:tid::uuid, :cid, :rid)
+                INSERT INTO matters (tenant_id, client_id, registration_id, law)
+                VALUES (CAST(:tid AS uuid), :cid, :rid, :law)
                 RETURNING matter_id
                 """,
-                Map.of("tid", tenantId, "cid", clientId, "rid", registrationId),
+                Map.of("tid", tenantId, "cid", clientId, "rid", registrationId,
+                        "law", String.valueOf(registration.get(0).get("registration_type"))),
                 UUID.class);
     }
 
@@ -529,21 +594,24 @@ public class NoticeController {
     // ---- Request records ----
 
     public record CreateNoticeRequest(
-            UUID clientId,
-            UUID registrationId,
+            @JsonProperty("client_id") @JsonAlias("clientId") UUID clientId,
+            @JsonProperty("registration_id") @JsonAlias("registrationId") UUID registrationId,
             String law,
-            String documentType,
-            LocalDate dueDate,
-            LocalDate issueDate,
-            LocalDate hearingDate,
-            String financialYear,
-            String assessmentYear,
+            @JsonProperty("document_type") @JsonAlias("documentType") String documentType,
+            @JsonProperty("due_date") @JsonAlias("dueDate") LocalDate dueDate,
+            @JsonProperty("issue_date") @JsonAlias("issueDate") LocalDate issueDate,
+            @JsonProperty("hearing_date") @JsonAlias("hearingDate") LocalDate hearingDate,
+            @JsonProperty("financial_year") @JsonAlias("financialYear") String financialYear,
+            @JsonProperty("assessment_year") @JsonAlias("assessmentYear") String assessmentYear,
             String authority,
-            String dinOrRfn,
-            String noticeNumber,
+            @JsonProperty("din_or_rfn") @JsonAlias("dinOrRfn") String dinOrRfn,
+            @JsonProperty("notice_number") @JsonAlias("noticeNumber") String noticeNumber,
             String issue,
-            UUID assignedTo,
-            String ingestChannel) {}
+            @JsonProperty("assigned_to") @JsonAlias("assignedTo") UUID assignedTo,
+            @JsonProperty("ingest_channel") @JsonAlias("ingestChannel") String ingestChannel) {}
 
-    public record LifecycleRequest(String targetStatus, String reason) {}
+    /** The website sends {@code lifecycle_status}; {@code targetStatus} / {@code target_status} are still accepted. */
+    public record LifecycleRequest(
+            @JsonProperty("lifecycle_status") @JsonAlias({"targetStatus", "target_status"}) String targetStatus,
+            String reason) {}
 }

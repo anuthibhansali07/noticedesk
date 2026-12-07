@@ -1,6 +1,7 @@
 package com.noticedesk.api.controller;
 
 import com.noticedesk.api.config.AppProperties;
+import com.noticedesk.api.exception.AppException;
 import com.noticedesk.api.exception.AppValidationException;
 import com.noticedesk.api.exception.NotFoundException;
 import com.noticedesk.api.service.AuditService;
@@ -8,6 +9,9 @@ import com.noticedesk.api.service.DocxExportService;
 import com.noticedesk.api.service.layout.ReplyLayoutBuilder;
 import com.noticedesk.api.security.TenantContextHolder;
 import com.noticedesk.api.workflow.WorkflowDispatcher;
+import com.fasterxml.jackson.annotation.JsonAlias;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ContentDisposition;
@@ -19,9 +23,11 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
-import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -37,25 +43,54 @@ public class DraftController {
     private final AppProperties properties;
     private final WorkflowDispatcher workflowDispatcher;
     private final DocxExportService docxExportService;
+    private final com.noticedesk.api.service.findings.DraftFindingsService findingsService;
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+
+    /** Short transactions around the notice lookup; the v7 run itself runs outside any transaction (minutes long). */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.transaction.support.TransactionTemplate transactionTemplate;
+
+    /** Draft rows of a run in progress or a run that stopped; not a version of the reply (see V7DraftRunner). */
+    static final List<String> RUN_STATES = List.of("generating", "failed");
+
+    /** Reply formats the partner can choose (same values as the drafts.format_profile CHECK, V30). */
+    public static final List<String> FORMAT_PROFILES = List.of("full_submission", "tabular_reconciliation", "adjournment");
+    public static final String DEFAULT_FORMAT_PROFILE = "full_submission";
+    /** Tones the partner can choose (same values as the drafts.tone CHECK, V15). */
+    public static final List<String> TONES = List.of("formal", "assertive", "conciliatory");
+    public static final String DEFAULT_TONE = "formal";
+    /** Longest partner instruction accepted (as the Python route). */
+    static final int MAX_PARTNER_INSTRUCTIONS = 4000;
 
     // ---- POST /v1/notices/{id}/draft ----
 
+    /**
+     * Generates a draft (v7 pipeline by default, see {@link WorkflowDispatcher#dispatchGenerateDraft}). Not one
+     * transaction: the run takes minutes and must be able to record a failed state. A failed run answers HTTP 422 with
+     * {@code error.message} = the reason and {@code error.details.draft_id}; the website shows the message.
+     */
     @PostMapping("/notices/{id}/draft")
     @ResponseStatus(HttpStatus.CREATED)
-    @Transactional
     public Map<String, Object> generateDraft(
             @PathVariable UUID id,
             @RequestBody(required = false) GenerateDraftRequest request) {
         String tenantId = TenantContextHolder.getTenantId();
         String userId = TenantContextHolder.getUserId();
 
-        jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)",
-                Map.of("tid", tenantId), String.class);
+        // Validate the choices before anything else; an unknown value is a 400, not a silent default.
+        String formatProfile = choice(request != null ? request.formatProfile() : null,
+                FORMAT_PROFILES, DEFAULT_FORMAT_PROFILE, "format_profile");
+        String tone = choice(request != null ? request.tone() : null, TONES, DEFAULT_TONE, "tone");
+        if (request != null && request.partnerInstructions() != null
+                && request.partnerInstructions().length() > MAX_PARTNER_INSTRUCTIONS) {
+            throw badRequest("partner_instructions is longer than " + MAX_PARTNER_INSTRUCTIONS + " characters");
+        }
 
         // Find matter_id from notice
-        var noticeRows = jdbc.queryForList(
-                "SELECT notice_id, matter_id FROM notices WHERE notice_id = :nid",
-                Map.of("nid", id));
+        var noticeRows = inTenantTx(tenantId, () -> jdbc.queryForList(
+                "SELECT notice_id, matter_id FROM notices WHERE notice_id = :nid AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("nid", id, "tid", tenantId)));
         if (noticeRows.isEmpty()) {
             throw new NotFoundException("Notice not found: " + id);
         }
@@ -68,11 +103,11 @@ public class DraftController {
         job.put("matter_id", matterId.toString());
         job.put("tenant_id", tenantId);
         job.put("user_id", userId);
-        if (request != null) {
-            if (request.tone() != null) job.put("tone", request.tone());
-            if (request.partnerInstructions() != null) job.put("partner_instructions", request.partnerInstructions());
-            job.put("include_cross_registration", Boolean.TRUE.equals(request.includeCrossRegistration()));
-        }
+        job.put("tone", tone);
+        job.put("format_profile", formatProfile);
+        job.put("partner_instructions", request != null && request.partnerInstructions() != null
+                ? request.partnerInstructions() : "");
+        job.put("include_cross_registration", request != null && Boolean.TRUE.equals(request.includeCrossRegistration()));
 
         // Commit read transaction context, then call workflow
         Map<String, Object> result = workflowDispatcher.dispatchGenerateDraft(job);
@@ -80,42 +115,88 @@ public class DraftController {
         UUID draftId = UUID.fromString((String) result.get("draftId"));
         int version = (int) result.getOrDefault("version", 1);
 
-        auditService.emit(tenantId, userId, "draft.generated", "drafts", draftId.toString(),
-                null, Map.of("notice_id", id.toString(), "version", version), 1);
+        inTenantTx(tenantId, () -> {
+            auditService.emit(tenantId, userId, "draft.generated", "drafts", draftId.toString(),
+                    null, Map.of("notice_id", id.toString(), "version", version), 1);
+            return null;
+        });
 
         log.info("Draft generated: draft_id={} notice_id={} version={} tenant={}", draftId, id, version, tenantId);
 
-        return Map.of(
-                "draft_id", draftId,
-                "notice_id", id,
-                "matter_id", matterId,
-                "version", version,
-                "citation_summary", result.getOrDefault("citationSummary", Map.of()),
-                "sections_kept", result.getOrDefault("sectionsKept", 0));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("draft_id", draftId);
+        out.put("notice_id", id);
+        out.put("matter_id", matterId);
+        out.put("version", version);
+        out.put("format_profile", formatProfile);
+        out.put("citation_summary", result.getOrDefault("citationSummary", Map.of()));
+        out.put("sections_kept", result.getOrDefault("sectionsKept", 0));
+        return out;
     }
 
     // ---- GET /v1/matters/{id}/drafts ----
 
     @GetMapping("/matters/{id}/drafts")
-    @Transactional
+    @Transactional(readOnly = true)
     public Map<String, Object> listDrafts(@PathVariable UUID id) {
+        return listDrafts(id, false);
+    }
+
+    /**
+     * The matter's draft versions, newest first. Rows of a run in progress ('generating') or a run that stopped
+     * ('failed') are not versions of the reply and are left out unless {@code include_failed=true} (the website opens
+     * the newest version, which must be a complete draft).
+     */
+    @GetMapping(value = "/matters/{id}/drafts", params = "include_failed")
+    @Transactional(readOnly = true)
+    public Map<String, Object> listDrafts(@PathVariable UUID id,
+                                          @RequestParam(name = "include_failed", defaultValue = "false") boolean includeFailed) {
         String tenantId = TenantContextHolder.getTenantId();
 
         jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)",
                 Map.of("tid", tenantId), String.class);
 
-        List<Map<String, Object>> drafts = jdbc.queryForList(
+        // another firm's (or an unknown) matter is a 404, not an empty list
+        if (jdbc.queryForList("SELECT matter_id FROM matters WHERE matter_id = :mid AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("mid", id, "tid", tenantId)).isEmpty()) {
+            throw new NotFoundException("Matter not found: " + id);
+        }
+
+        List<Map<String, Object>> rows = jdbc.queryForList(
                 """
-                SELECT d.draft_id, d.matter_id, d.version, d.status, d.created_at,
+                SELECT d.draft_id, d.version, d.status, d.tone, d.format_profile, d.notice_id,
+                       d.model_used, d.prompt_version, d.failure_reason,
+                       d.citation_summary::text AS citation_summary_json, d.generated_at,
                        u.name AS generated_by_name
                 FROM drafts d
-                LEFT JOIN users u ON u.user_id = d.generated_by
-                WHERE d.matter_id = :mid
+                LEFT JOIN users u ON u.user_id = d.generated_by_user_id
+                WHERE d.matter_id = :mid AND d.tenant_id = CAST(:tid AS uuid)
+                  AND (:includeFailed OR d.status NOT IN ('generating', 'failed'))
                 ORDER BY d.version DESC
                 """,
-                Map.of("mid", id));
+                Map.of("mid", id, "tid", tenantId, "includeFailed", includeFailed));
 
-        return Map.of("drafts", drafts, "total", drafts.size());
+        List<Map<String, Object>> drafts = new ArrayList<>();
+        for (Map<String, Object> r : rows) {
+            Map<String, Object> d = new LinkedHashMap<>();
+            d.put("draft_id", String.valueOf(r.get("draft_id")));
+            d.put("version", r.get("version"));
+            d.put("status", r.get("status"));
+            d.put("tone", r.get("tone"));
+            d.put("format_profile", r.get("format_profile"));
+            d.put("notice_id", r.get("notice_id") != null ? r.get("notice_id").toString() : null);
+            d.put("model_used", r.get("model_used"));
+            d.put("prompt_version", r.get("prompt_version"));
+            d.put("citation_summary", readJson(r.get("citation_summary_json"), null));
+            d.put("generated_at", isoTimestamp(r.get("generated_at")));
+            d.put("generated_by_name", r.get("generated_by_name"));
+            if (r.get("failure_reason") != null) d.put("failure_reason", r.get("failure_reason"));
+            drafts.add(d);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("drafts", drafts);
+        out.put("total", drafts.size());
+        return out;
     }
 
     // ---- GET /v1/drafts/{id} ----
@@ -130,37 +211,240 @@ public class DraftController {
 
         var draftRows = jdbc.queryForList(
                 """
-                SELECT d.draft_id, d.matter_id, d.version, d.status, d.sections, d.internal_note,
-                       d.edits_log, d.created_at,
+                SELECT d.draft_id, d.matter_id, d.version, d.status, d.tone, d.format_profile, d.notice_id,
+                       d.model_used, d.prompt_version, d.sections::text AS sections_json,
+                       d.citation_summary::text AS citation_summary_json,
+                       d.paragraph_to_source_map::text AS paragraph_to_source_map_json,
+                       d.internal_partner_note, d.edits_log::text AS edits_log_json, d.generated_at,
+                       d.failure_reason, d.cost_inr,
                        u.name AS generated_by_name
                 FROM drafts d
-                LEFT JOIN users u ON u.user_id = d.generated_by
-                WHERE d.draft_id = :did
+                LEFT JOIN users u ON u.user_id = d.generated_by_user_id
+                WHERE d.draft_id = :did AND d.tenant_id = CAST(:tid AS uuid)
                 """,
-                Map.of("did", id));
+                Map.of("did", id, "tid", tenantId));
 
         if (draftRows.isEmpty()) {
-            throw new NotFoundException("Draft not found: " + id);
+            throw new NotFoundException("draft not found");
+        }
+        Map<String, Object> row = draftRows.get(0);
+
+        List<Map<String, Object>> citationRows = jdbc.queryForList(
+                """
+                SELECT citation_id, case_name, citation_string,
+                       paragraph_referenced, proposition_for_which_cited,
+                       status, source_url, verification_tier,
+                       verified_paragraph_text, proposition_match_confidence,
+                       verified_at, action_taken
+                FROM citations
+                WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)
+                ORDER BY status, case_name
+                """,
+                Map.of("did", id, "tid", tenantId));
+
+        List<Map<String, Object>> citations = new ArrayList<>();
+        for (Map<String, Object> c : citationRows) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("citation_id", String.valueOf(c.get("citation_id")));
+            out.put("case_name", c.get("case_name"));
+            out.put("citation_string", c.get("citation_string"));
+            out.put("paragraph_referenced", c.get("paragraph_referenced"));
+            out.put("proposition_for_which_cited", c.get("proposition_for_which_cited"));
+            out.put("status", c.get("status"));
+            out.put("source_url", c.get("source_url"));
+            out.put("verification_tier", c.get("verification_tier"));
+            out.put("verified_paragraph_text", c.get("verified_paragraph_text"));
+            out.put("proposition_match_confidence",
+                    c.get("proposition_match_confidence") instanceof Number n ? n.doubleValue() : null);
+            out.put("verified_at", isoTimestamp(c.get("verified_at")));
+            out.put("action_taken", c.get("action_taken"));
+            citations.add(out);
         }
 
-        Map<String, Object> draft = new HashMap<>(draftRows.get(0));
-
-        List<Map<String, Object>> citations = jdbc.queryForList(
-                """
-                SELECT citation_id, section_num, text, source_type, source_ref, confidence, created_at
-                FROM draft_citations
-                WHERE draft_id = :did
-                ORDER BY section_num, citation_id
-                """,
-                Map.of("did", id));
-
+        Map<String, Object> draft = new LinkedHashMap<>();
+        draft.put("draft_id", String.valueOf(row.get("draft_id")));
+        draft.put("matter_id", String.valueOf(row.get("matter_id")));
+        draft.put("version", row.get("version"));
+        draft.put("status", row.get("status"));
+        draft.put("tone", row.get("tone"));
+        draft.put("format_profile", row.get("format_profile"));
+        draft.put("notice_id", row.get("notice_id") != null ? row.get("notice_id").toString() : null);
+        draft.put("model_used", row.get("model_used"));
+        draft.put("prompt_version", row.get("prompt_version"));
+        draft.put("sections", readJson(row.get("sections_json"), List.of()));
+        draft.put("citation_summary", readJson(row.get("citation_summary_json"), Map.of()));
+        draft.put("paragraph_to_source_map", readJson(row.get("paragraph_to_source_map_json"), List.of()));
+        draft.put("internal_partner_note", row.get("internal_partner_note"));
+        draft.put("edits_log", readJson(row.get("edits_log_json"), List.of()));
+        draft.put("generated_at", isoTimestamp(row.get("generated_at")));
+        draft.put("generated_by_name", row.get("generated_by_name"));
         draft.put("citations", citations);
-
+        // a stopped run: the reason the partner sees; the run's spend (also on a complete v7 draft)
+        draft.put("failure_reason", row.get("failure_reason"));
+        draft.put("cost_inr", row.get("cost_inr") instanceof Number n ? n.doubleValue() : null);
+        putFindings(draft, UUID.fromString(tenantId), id, row.get("status"));
         return draft;
+    }
+
+    /**
+     * The draft's findings (blocking first), the open blocking ones, and whether the draft may be exported / approved.
+     * A run in progress or a stopped run has no findings.
+     */
+    private void putFindings(Map<String, Object> draft, UUID tenantId, UUID draftId, Object status) {
+        // whether the caller may override a finding (firm admins only; the override route checks again)
+        com.noticedesk.api.security.AuthClaims caller = TenantContextHolder.get();
+        draft.put("can_override", caller != null && caller.isAdmin());
+        if (status != null && RUN_STATES.contains(status.toString())) {
+            draft.put("findings", List.of());
+            draft.put("open_blocking_count", 0);
+            draft.put("blocked", false);
+            return;
+        }
+        List<Map<String, Object>> openBlocking = findingsService.openBlocking(tenantId, draftId);
+        draft.put("findings", findingsService.findings(tenantId, draftId).isEmpty() && !openBlocking.isEmpty()
+                ? openBlocking : findingsService.findings(tenantId, draftId));
+        draft.put("open_blocking_count", openBlocking.size());
+        draft.put("blocked", !openBlocking.isEmpty());
+        draft.put("blocked_reason", openBlocking.isEmpty() ? null : blockedMessage(openBlocking.size()));
+    }
+
+    static String blockedMessage(int n) {
+        return n + " blocking finding" + (n == 1 ? " is" : "s are") + " open: the draft cannot be exported, approved or marked"
+                + " final until " + (n == 1 ? "it is" : "they are") + " fixed in the text or overridden by a firm admin with a reason.";
+    }
+
+    /** 409 with the open blocking findings when the draft has any (export, approval, marking final). */
+    private void refuseWhileBlocked(UUID tenantId, UUID draftId, String action) {
+        List<Map<String, Object>> openBlocking = findingsService.openBlocking(tenantId, draftId);
+        if (openBlocking.isEmpty()) return;
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("draft_id", draftId.toString());
+        details.put("action", action);
+        details.put("open_blocking_count", openBlocking.size());
+        details.put("findings", openBlocking);
+        throw new AppException("This draft cannot be " + action + ": " + blockedMessage(openBlocking.size()), "draft_blocked", 409, details);
+    }
+
+    // ---- GET /v1/drafts/{id}/findings ----
+
+    @GetMapping("/drafts/{id}/findings")
+    @Transactional
+    public Map<String, Object> getFindings(@PathVariable UUID id) {
+        String tenantId = TenantContextHolder.getTenantId();
+        jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)", Map.of("tid", tenantId), String.class);
+        var rows = jdbc.queryForList("SELECT status FROM drafts WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("did", id, "tid", tenantId));
+        if (rows.isEmpty()) throw new NotFoundException("draft not found");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("draft_id", id.toString());
+        putFindings(out, UUID.fromString(tenantId), id, rows.get(0).get("status"));
+        return out;
+    }
+
+    // ---- POST /v1/drafts/{id}/findings/{findingId}/override ----
+
+    /**
+     * A firm admin accepts ONE open finding with a written reason (who, when and why are stored and shown). Members get
+     * 403; a missing or short reason is 422; a finding that is not open (closed, already overridden) is 409. There is no
+     * route that overrides several findings at once.
+     */
+    @PostMapping("/drafts/{id}/findings/{findingId}/override")
+    @Transactional
+    public Map<String, Object> overrideFinding(@PathVariable UUID id, @PathVariable UUID findingId,
+                                               @RequestBody(required = false) OverrideRequest request) {
+        com.noticedesk.api.security.AuthClaims caller = TenantContextHolder.get();
+        String tenantId = TenantContextHolder.getTenantId();
+        jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)", Map.of("tid", tenantId), String.class);
+        var rows = jdbc.queryForList("SELECT status FROM drafts WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("did", id, "tid", tenantId));
+        if (rows.isEmpty()) throw new NotFoundException("draft not found");
+        if (caller == null || !caller.isAdmin()) {
+            throw new com.noticedesk.api.exception.ForbiddenException("only a firm admin can override a draft finding");
+        }
+        String reason = request != null && request.reason() != null ? request.reason().trim() : "";
+        if (reason.length() < com.noticedesk.api.service.findings.DraftFindingsService.MIN_OVERRIDE_REASON) {
+            throw new AppValidationException("a written reason of at least "
+                    + com.noticedesk.api.service.findings.DraftFindingsService.MIN_OVERRIDE_REASON + " characters is required");
+        }
+        var result = findingsService.override(UUID.fromString(tenantId), id, findingId, caller.userId(), reason);
+        switch (result) {
+            case NOT_FOUND -> throw new NotFoundException("finding not found");
+            case NOT_OPEN -> throw new AppException("this finding is not open (already closed or overridden)", "finding_not_open", 409);
+            default -> { }
+        }
+        auditService.emit(tenantId, caller.userId(), "draft.finding_overridden", "drafts", id.toString(), null,
+                Map.of("finding_id", findingId.toString(), "reason", reason), 2);
+        log.info("Draft finding overridden: draft_id={} finding_id={} by={} tenant={}", id, findingId, caller.userId(), tenantId);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("draft_id", id.toString());
+        putFindings(out, UUID.fromString(tenantId), id, rows.get(0).get("status"));
+        return out;
+    }
+
+    // ---- POST /v1/drafts/{id}/status and /approve ----
+
+    /** Draft statuses that mean the reply is approved to leave the firm: blocked while a blocking finding is open. */
+    static final List<String> APPROVED_STATUSES = List.of("client_review", "final", "filed");
+    static final List<String> SETTABLE_STATUSES = List.of("draft", "partner_review", "client_review", "final", "filed");
+
+    /** Approves the draft (status {@code final}). 409 while a blocking finding is open. */
+    @PostMapping("/drafts/{id}/approve")
+    @Transactional
+    public Map<String, Object> approveDraft(@PathVariable UUID id) {
+        return setStatus(id, new StatusRequest("final"));
+    }
+
+    /**
+     * Moves the draft to a status. {@code client_review}, {@code final} and {@code filed} approve the reply and are
+     * refused with 409 (and the findings) while a blocking finding is open; {@code draft} and {@code partner_review} are
+     * always allowed. The change is recorded in approvals_log.
+     */
+    @PostMapping("/drafts/{id}/status")
+    @Transactional
+    public Map<String, Object> setStatus(@PathVariable UUID id, @RequestBody StatusRequest request) {
+        String tenantId = TenantContextHolder.getTenantId();
+        String userId = TenantContextHolder.getUserId();
+        jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)", Map.of("tid", tenantId), String.class);
+        String target = request != null && request.status() != null ? request.status().trim() : "";
+        if (!SETTABLE_STATUSES.contains(target)) {
+            throw badRequest("status must be one of " + String.join(", ", SETTABLE_STATUSES));
+        }
+        var rows = jdbc.queryForList(
+                "SELECT status, approvals_log::text AS approvals_json FROM drafts WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("did", id, "tid", tenantId));
+        if (rows.isEmpty()) throw new NotFoundException("draft not found");
+        refuseRunState(rows.get(0).get("status"));
+        if (APPROVED_STATUSES.contains(target)) {
+            refuseWhileBlocked(UUID.fromString(tenantId), id, "final".equals(target) ? "marked final" : "approved");
+        }
+        @SuppressWarnings("unchecked")
+        List<Object> log = new ArrayList<>((List<Object>) readJson(rows.get(0).get("approvals_json"), List.of()));
+        Map<String, Object> entry = new LinkedHashMap<>();
+        entry.put("at", OffsetDateTime.now(ZoneOffset.UTC).toString());
+        entry.put("user_id", userId);
+        entry.put("from", rows.get(0).get("status"));
+        entry.put("to", target);
+        log.add(entry);
+        jdbc.update(
+                """
+                UPDATE drafts SET status = :status, approvals_log = CAST(:log AS jsonb)
+                WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)
+                """, Map.of("status", target, "log", toJsonString(log), "did", id, "tid", tenantId));
+        auditService.emit(tenantId, userId, "draft.status_changed", "drafts", id.toString(),
+                Map.of("status", String.valueOf(rows.get(0).get("status"))), Map.of("status", target), 2);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("draft_id", id.toString());
+        out.put("status", target);
+        return out;
     }
 
     // ---- PATCH /v1/drafts/{id}/section ----
 
+    /**
+     * Inline edit of one section's body_html. Creates a new draft version (the history stays
+     * traceable); every other section, the citations, the source map and the internal note are
+     * carried over. Nothing changes when the text and note are the same.
+     */
     @PatchMapping("/drafts/{id}/section")
     @Transactional
     public Map<String, Object> editSection(
@@ -174,103 +458,160 @@ public class DraftController {
                 Map.of("tid", tenantId), String.class);
 
         if (request.sectionNum() == null) {
-            throw new AppValidationException("sectionNum is required");
+            throw new AppValidationException("section_num is required");
         }
         if (request.bodyHtml() == null) {
-            throw new AppValidationException("bodyHtml is required");
+            throw new AppValidationException("body_html is required");
         }
 
-        // Load existing draft
         var draftRows = jdbc.queryForList(
                 """
-                SELECT draft_id, matter_id, version, sections, edits_log, internal_note, status, generated_by
-                FROM drafts WHERE draft_id = :did
+                SELECT matter_id, sections::text AS sections_json,
+                       citation_summary::text AS citation_summary_json,
+                       paragraph_to_source_map::text AS paragraph_to_source_map_json,
+                       internal_partner_note, tone, model_used, prompt_version,
+                       edits_log::text AS edits_log_json, notice_id, format_profile, status
+                FROM drafts WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)
                 """,
-                Map.of("did", id));
+                Map.of("did", id, "tid", tenantId));
 
         if (draftRows.isEmpty()) {
-            throw new NotFoundException("Draft not found: " + id);
+            throw new NotFoundException("draft not found");
         }
+        refuseRunState(draftRows.get(0).get("status"));
 
         Map<String, Object> existing = draftRows.get(0);
         UUID matterId = (UUID) existing.get("matter_id");
 
-        // Parse existing sections (stored as JSONB)
         @SuppressWarnings("unchecked")
-        List<Map<String, Object>> sections = (List<Map<String, Object>>) existing.getOrDefault("sections", List.of());
+        List<Map<String, Object>> sections = (List<Map<String, Object>>) readJson(existing.get("sections_json"), List.of());
 
-        // Update the target section
-        boolean found = false;
+        Map<String, Object> target = null;
+        for (Map<String, Object> section : sections) {
+            if (sectionNum(section) == request.sectionNum()) {
+                target = section;
+                break;
+            }
+        }
+        if (target == null) {
+            throw new AppValidationException("section " + request.sectionNum() + " not in this draft");
+        }
+
+        String beforeBody = target.get("body_html") != null ? target.get("body_html").toString() : "";
+        String currentNote = (String) existing.get("internal_partner_note");
+        if (beforeBody.equals(request.bodyHtml())
+                && (request.internalPartnerNote() == null || request.internalPartnerNote().equals(currentNote))) {
+            Map<String, Object> unchanged = new LinkedHashMap<>();
+            unchanged.put("draft_id", id.toString());
+            unchanged.put("changed", false);
+            return unchanged;
+        }
+
         List<Map<String, Object>> updatedSections = new ArrayList<>();
         for (Map<String, Object> section : sections) {
-            Map<String, Object> updatedSection = new HashMap<>(section);
-            Object snum = section.get("num");
-            if (snum != null && snum.toString().equals(request.sectionNum().toString())) {
-                updatedSection.put("body_html", request.bodyHtml());
-                found = true;
+            Map<String, Object> copy = new LinkedHashMap<>(section);
+            if (sectionNum(section) == request.sectionNum()) {
+                copy.put("body_html", request.bodyHtml());
             }
-            updatedSections.add(updatedSection);
+            updatedSections.add(copy);
         }
+        String newNote = request.internalPartnerNote() != null ? request.internalPartnerNote() : currentNote;
 
-        if (!found) {
-            throw new NotFoundException("Section " + request.sectionNum() + " not found in draft");
-        }
-
-        // Compute next version
         Integer nextVersion = jdbc.queryForObject(
-                "SELECT COALESCE(MAX(version), 0) + 1 FROM drafts WHERE matter_id = :mid",
-                Map.of("mid", matterId),
+                "SELECT COALESCE(MAX(version), 0) + 1 FROM drafts WHERE matter_id = :mid AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("mid", matterId, "tid", tenantId),
                 Integer.class);
 
-        // Build edits_log entry
         @SuppressWarnings("unchecked")
-        List<Map<String, Object>> editsLog = (List<Map<String, Object>>) existing.getOrDefault("edits_log", new ArrayList<>());
-        List<Map<String, Object>> newEditsLog = new ArrayList<>(editsLog);
-        newEditsLog.add(Map.of(
-                "section_num", request.sectionNum(),
-                "edited_by", userId,
-                "edited_at", LocalDateTime.now().toString(),
-                "note", request.note() != null ? request.note() : ""));
+        List<Object> editsLog = new ArrayList<>((List<Object>) readJson(existing.get("edits_log_json"), List.of()));
+        Map<String, Object> edit = new LinkedHashMap<>();
+        edit.put("at", OffsetDateTime.now(ZoneOffset.UTC).toString());
+        edit.put("user_id", userId);
+        edit.put("section_num", request.sectionNum());
+        edit.put("before_length", beforeBody.length());
+        edit.put("after_length", request.bodyHtml().length());
+        edit.put("type", "section_edit");
+        editsLog.add(edit);
 
-        // Insert new draft version
+        Map<String, Object> params = new HashMap<>();
+        params.put("mid", matterId);
+        params.put("tid", tenantId);
+        params.put("version", nextVersion);
+        params.put("model", existing.get("model_used"));
+        params.put("pv", existing.get("prompt_version"));
+        params.put("tone", existing.get("tone"));
+        params.put("sections", toJsonString(updatedSections));
+        params.put("csum", toJsonString(readJson(existing.get("citation_summary_json"), Map.of())));
+        params.put("pmap", toJsonString(readJson(existing.get("paragraph_to_source_map_json"), List.of())));
+        params.put("note", newNote);
+        params.put("edits", toJsonString(editsLog));
+        params.put("uid", userId);
+        // The edited version answers the same notice in the same format.
+        params.put("notice_id", existing.get("notice_id"));
+        params.put("format_profile", existing.get("format_profile"));
         UUID newDraftId = jdbc.queryForObject(
                 """
-                INSERT INTO drafts (matter_id, tenant_id, version, status, sections, edits_log, internal_note, generated_by)
-                VALUES (:mid, :tid::uuid, :version, :status, :sections::jsonb, :edits::jsonb, :note, :gen_by::uuid)
+                INSERT INTO drafts (tenant_id, matter_id, version, status, model_used, prompt_version, tone,
+                                    sections, citation_summary, paragraph_to_source_map, internal_partner_note,
+                                    edits_log, content, generated_at, generated_by_user_id, notice_id, format_profile)
+                VALUES (CAST(:tid AS uuid), :mid, :version, 'draft', :model, :pv, :tone,
+                        CAST(:sections AS jsonb), CAST(:csum AS jsonb), CAST(:pmap AS jsonb), :note,
+                        CAST(:edits AS jsonb), CAST(:sections AS jsonb), NOW(), CAST(:uid AS uuid),
+                        :notice_id, :format_profile)
                 RETURNING draft_id
                 """,
-                Map.of(
-                        "mid", matterId,
-                        "tid", tenantId,
-                        "version", nextVersion,
-                        "status", existing.get("status"),
-                        "sections", toJsonString(updatedSections),
-                        "edits", toJsonString(newEditsLog),
-                        "note", existing.getOrDefault("internal_note", ""),
-                        "gen_by", existing.get("generated_by")),
+                params,
                 UUID.class);
 
-        // Copy citations from old draft to new draft
+        // Copy the citation rows so the new version keeps them.
         jdbc.update(
                 """
-                INSERT INTO draft_citations (draft_id, section_num, text, source_type, source_ref, confidence)
-                SELECT :new_did, section_num, text, source_type, source_ref, confidence
-                FROM draft_citations WHERE draft_id = :old_did
+                INSERT INTO citations (tenant_id, draft_id, case_name, citation_string,
+                                       paragraph_referenced, proposition_for_which_cited, status,
+                                       source_url, verification_tier, verified_paragraph_text,
+                                       proposition_match_confidence, verified_at, action_taken)
+                SELECT tenant_id, :new_did, case_name, citation_string,
+                       paragraph_referenced, proposition_for_which_cited, status,
+                       source_url, verification_tier, verified_paragraph_text,
+                       proposition_match_confidence, verified_at, action_taken
+                FROM citations WHERE draft_id = :old_did AND tenant_id = CAST(:tid AS uuid)
                 """,
-                Map.of("new_did", newDraftId, "old_did", id));
+                Map.of("new_did", newDraftId, "old_did", id, "tid", tenantId));
+
+        // the deterministic checks run again on the edited text: findings that no longer apply close, overrides stay
+        List<Map<String, Object>> findings = findingsService.carryForEdit(UUID.fromString(tenantId),
+                (UUID) existing.get("notice_id"), id, newDraftId, nextVersion,
+                com.noticedesk.api.service.findings.DraftFindingsService.toSections(updatedSections));
 
         auditService.emit(tenantId, userId, "draft.section_edited", "drafts", newDraftId.toString(),
-                Map.of("parent_draft_id", id.toString()),
-                Map.of("section_num", request.sectionNum(), "version", nextVersion), 1);
+                Map.of("source_draft_id", id.toString(), "section_num", request.sectionNum(),
+                        "before_length", beforeBody.length()),
+                Map.of("new_draft_id", newDraftId.toString(), "version", nextVersion,
+                        "after_length", request.bodyHtml().length()), 1);
 
         log.info("Draft section edited: old_draft_id={} new_draft_id={} section={} tenant={}",
                 id, newDraftId, request.sectionNum(), tenantId);
 
-        return Map.of(
-                "draft_id", newDraftId,
-                "version", nextVersion,
-                "matter_id", matterId,
-                "parent_draft_id", id);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("draft_id", newDraftId.toString());
+        out.put("version", nextVersion);
+        out.put("source_draft_id", id.toString());
+        out.put("changed", true);
+        long openBlocking = findings.stream()
+                .filter(f -> "blocking".equals(f.get("severity")) && "open".equals(f.get("status"))).count();
+        out.put("open_blocking_count", openBlocking);
+        out.put("findings", findings);
+        return out;
+    }
+
+    private static int sectionNum(Map<String, Object> section) {
+        Object n = section.get("num");
+        if (n instanceof Number num) return num.intValue();
+        try {
+            return n != null ? Integer.parseInt(n.toString().strip()) : 0;
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     // ---- GET /v1/drafts/{id}/export ----
@@ -288,16 +629,20 @@ public class DraftController {
         // Load draft + matter + notice + client + registration + tenant info
         var draftRows = jdbc.queryForList(
                 """
-                SELECT d.draft_id, d.matter_id, d.version, d.sections, d.internal_note, d.status
-                FROM drafts d WHERE d.draft_id = :did
+                SELECT d.draft_id, d.matter_id, d.version, d.sections::text AS sections_json,
+                       d.internal_partner_note, d.status
+                FROM drafts d WHERE d.draft_id = :did AND d.tenant_id = CAST(:tid AS uuid)
                 """,
-                Map.of("did", id));
+                Map.of("did", id, "tid", tenantId));
 
         if (draftRows.isEmpty()) {
             throw new NotFoundException("Draft not found: " + id);
         }
 
         Map<String, Object> draft = draftRows.get(0);
+        refuseRunState(draft.get("status"));
+        // a draft with an open blocking finding does not leave the system as a Word file (server-side, whatever the UI does)
+        refuseWhileBlocked(UUID.fromString(tenantId), id, "exported");
         UUID matterId = (UUID) draft.get("matter_id");
 
         var matterRows = jdbc.queryForList(
@@ -326,8 +671,8 @@ public class DraftController {
         context.put("tenant_id", tenantId);
 
         @SuppressWarnings("unchecked")
-        List<Map<String, Object>> sections = (List<Map<String, Object>>) draft.getOrDefault("sections", List.of());
-        String internalNote = (String) draft.getOrDefault("internal_note", "");
+        List<Map<String, Object>> sections = (List<Map<String, Object>>) readJson(draft.get("sections_json"), List.of());
+        String internalNote = draft.get("internal_partner_note") != null ? (String) draft.get("internal_partner_note") : "";
 
         String fyOrAy = context.get("financial_year") != null
                 ? "FY " + context.get("financial_year")
@@ -372,17 +717,81 @@ public class DraftController {
 
     // ---- Helpers ----
 
+    /** A 409 for a draft row that is not a complete draft (a run in progress or a run that stopped). */
+    static void refuseRunState(Object status) {
+        if (status != null && RUN_STATES.contains(status.toString())) {
+            throw new AppException("this draft is " + status + ", not a complete draft; generate the draft again",
+                    "draft_not_complete", 409);
+        }
+    }
+
+    private <T> T inTenantTx(String tenantId, java.util.function.Supplier<T> work) {
+        java.util.function.Supplier<T> withTenant = () -> {
+            jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)", Map.of("tid", tenantId), String.class);
+            return work.get();
+        };
+        return transactionTemplate != null ? transactionTemplate.execute(s -> withTenant.get()) : withTenant.get();
+    }
+
     private String toJsonString(Object obj) {
         try {
-            return new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(obj);
+            return JSON.writeValueAsString(obj);
         } catch (Exception e) {
             return "[]";
         }
     }
 
+    /** The value when it is one of {@code allowed}, the default when absent or blank; otherwise a 400. */
+    static String choice(String value, List<String> allowed, String defaultValue, String field) {
+        if (value == null || value.isBlank()) return defaultValue;
+        if (!allowed.contains(value)) {
+            throw badRequest(field + " must be one of " + String.join(", ", allowed) + " (got: " + value + ")");
+        }
+        return value;
+    }
+
+    private static AppException badRequest(String message) {
+        return new AppException(message, "validation_error", 400);
+    }
+
+    /** A JSONB column selected as text, parsed; the fallback when it is NULL or unreadable. */
+    static Object readJson(Object text, Object fallback) {
+        if (text == null) return fallback;
+        try {
+            Object value = JSON.readValue(text.toString(), Object.class);
+            return value != null ? value : fallback;
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    static String isoTimestamp(Object value) {
+        if (value == null) return null;
+        if (value instanceof java.sql.Timestamp ts) return ts.toInstant().toString();
+        return value.toString();
+    }
+
     // ---- Request records ----
 
-    public record EditSectionRequest(Integer sectionNum, String bodyHtml, String note) {}
+    /** Body of the override route: the admin's written reason (mandatory). */
+    public record OverrideRequest(String reason) {}
 
-    public record GenerateDraftRequest(String tone, String partnerInstructions, Boolean includeCrossRegistration) {}
+    /** Body of the status route. */
+    public record StatusRequest(String status) {}
+
+    /** The website sends snake_case (section_num, body_html, internal_partner_note); camelCase is still accepted. */
+    public record EditSectionRequest(
+            @JsonProperty("section_num") @JsonAlias("sectionNum") Integer sectionNum,
+            @JsonProperty("body_html") @JsonAlias("bodyHtml") String bodyHtml,
+            @JsonProperty("internal_partner_note") @JsonAlias("internalPartnerNote") String internalPartnerNote) {}
+
+    /**
+     * The website sends snake_case (partner_instructions, include_cross_registration, format_profile);
+     * camelCase is still accepted.
+     */
+    public record GenerateDraftRequest(
+            String tone,
+            @JsonProperty("partner_instructions") @JsonAlias("partnerInstructions") String partnerInstructions,
+            @JsonProperty("include_cross_registration") @JsonAlias("includeCrossRegistration") Boolean includeCrossRegistration,
+            @JsonProperty("format_profile") @JsonAlias("formatProfile") String formatProfile) {}
 }
