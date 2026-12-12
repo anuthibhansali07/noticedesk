@@ -378,6 +378,103 @@ public class DraftController {
         return out;
     }
 
+    // ---- GET /v1/drafts/{id}/issues ----
+
+    /**
+     * The draft's issues as the run matched and wrote them (issue_matches, one row per issue, restored real values):
+     * issue number, kind, notice paragraphs, match status, chosen and alternate card ids, why, the "not this if" checks,
+     * the facts to confirm with the client, flags, facts and the writer of the section; for an issue the system was unsure
+     * about (phase A4), its candidates (card id, reason, and why the ready draft is not valid when so), the deciding facts
+     * and, once a CA has chosen, the chosen card, who, when and the note. 404 for a draft of another firm (row-level
+     * security and the tenant filter both apply).
+     */
+    @GetMapping("/drafts/{id}/issues")
+    @Transactional
+    public Map<String, Object> getIssues(@PathVariable UUID id) {
+        String tenantId = TenantContextHolder.getTenantId();
+        jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)", Map.of("tid", tenantId), String.class);
+        var rows = jdbc.queryForList("SELECT notice_id FROM drafts WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("did", id, "tid", tenantId));
+        if (rows.isEmpty()) throw new NotFoundException("draft not found");
+        List<Map<String, Object>> issues = new java.util.ArrayList<>();
+        for (Map<String, Object> r : com.noticedesk.api.service.IssueMatchStore.forDraft(jdbc, UUID.fromString(tenantId), id)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("issue_no", r.get("issue_no"));
+            m.put("kind", r.get("kind"));
+            m.put("status", r.get("status"));
+            m.put("notice_paras", jsonValue(r.get("notice_paras")));
+            m.put("card_ids", jsonValue(r.get("card_ids")));
+            m.put("alternate_card_ids", jsonValue(r.get("alternate_card_ids")));
+            m.put("why", r.get("why"));
+            m.put("not_this_if", jsonValue(r.get("not_this_if")));
+            m.put("facts_to_confirm", jsonValue(r.get("facts_to_confirm")));
+            m.put("flags", jsonValue(r.get("flags")));
+            m.put("facts", jsonValue(r.get("facts")));
+            m.put("writer", r.get("writer"));
+            m.put("rejected_card_id", r.get("rejected_card_id"));
+            m.put("proposed_card_id", r.get("proposed_card_id"));
+            m.put("status_reason", r.get("status_reason"));
+            // phase A4: an unsure issue's candidates and deciding facts, and the CA's choice once made
+            m.put("candidates", jsonValue(r.get("candidates")));
+            m.put("deciding_facts", jsonValue(r.get("deciding_facts")));
+            m.put("chosen_card_id", r.get("chosen_card_id"));
+            m.put("chosen_by", r.get("chosen_by") != null ? r.get("chosen_by").toString() : null);
+            m.put("chosen_at", r.get("chosen_at") != null ? r.get("chosen_at").toString() : null);
+            m.put("chosen_note", r.get("chosen_note"));
+            issues.add(m);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("draft_id", id.toString());
+        out.put("notice_id", rows.get(0).get("notice_id") != null ? rows.get(0).get("notice_id").toString() : null);
+        out.put("issues", issues);
+        return out;
+    }
+
+    // ---- GET /v1/drafts/{id}/matching-log ----
+
+    /**
+     * The draft run's matching log (matching_logs, V42): the shortlist as shown to the matcher with label scores and ranks,
+     * the cutoff settings, the title pass and matching call usage and cost, and the rank of each issue's chosen card. Firm
+     * admins only (403 for a member); 404 for a draft of another firm, and when the run recorded no log.
+     */
+    @GetMapping("/drafts/{id}/matching-log")
+    @Transactional
+    public Map<String, Object> getMatchingLog(@PathVariable UUID id) {
+        com.noticedesk.api.security.AuthClaims caller = TenantContextHolder.get();
+        String tenantId = TenantContextHolder.getTenantId();
+        jdbc.queryForObject("SELECT set_config('app.current_tenant', :tid, true)", Map.of("tid", tenantId), String.class);
+        var rows = jdbc.queryForList("SELECT notice_id FROM drafts WHERE draft_id = :did AND tenant_id = CAST(:tid AS uuid)",
+                Map.of("did", id, "tid", tenantId));
+        if (rows.isEmpty()) throw new NotFoundException("draft not found");
+        if (caller == null || !caller.isAdmin()) {
+            throw new com.noticedesk.api.exception.ForbiddenException("only a firm admin can read the matching log");
+        }
+        Map<String, Object> r = com.noticedesk.api.service.MatchingLogStore.forDraft(jdbc, UUID.fromString(tenantId), id);
+        if (r == null) throw new NotFoundException("no matching log was recorded for this draft");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("draft_id", id.toString());
+        out.put("notice_id", r.get("notice_id") != null ? r.get("notice_id").toString() : null);
+        out.put("shortlist", jsonValue(r.get("shortlist")));
+        out.put("calls", jsonValue(r.get("calls")));
+        out.put("issues", jsonValue(r.get("issues")));
+        out.put("summary", jsonValue(r.get("summary")));
+        out.put("cost_inr", r.get("cost_inr"));
+        out.put("created_at", r.get("created_at") != null ? r.get("created_at").toString() : null);
+        return out;
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper ISSUE_JSON = new com.fasterxml.jackson.databind.ObjectMapper();
+
+    /** A JSONB column read as text, parsed; the raw text when it is not JSON. */
+    static Object jsonValue(Object text) {
+        if (text == null) return null;
+        try {
+            return ISSUE_JSON.readValue(text.toString(), Object.class);
+        } catch (Exception e) {
+            return text.toString();
+        }
+    }
+
     // ---- POST /v1/drafts/{id}/findings/{findingId}/override ----
 
     /**

@@ -250,6 +250,12 @@ public class AppProperties {
     @Data
     public static class Matching {
         private boolean allowDraftCards = false;
+        /**
+         * The matching prompt file under {@code prompts/} (env MATCHING_PROMPT): {@code issue_matching_v4} (default: the
+         * matcher may answer "unsure" between sibling cards and is given the objections the code counted) or
+         * {@code issue_matching_v3} (the earlier prompt, kept for a comparison run). Any other value falls back to v4.
+         */
+        private String prompt = "issue_matching_v4";
         private Shortlist shortlist = new Shortlist();
         private Citations citations = new Citations();
 
@@ -474,6 +480,12 @@ public class AppProperties {
         public static class IndianKanoon {
             private double costInrPerSearch = 0.0;
             private double costInrPerFragment = 0.0;
+            /**
+             * Send the court ("doctypes: supremecourt" / "doctypes: highcourts") and year ("fromdate: / todate:") of a
+             * case citation as IndianKanoon search filters. Off by default: the filter syntax has not been tried against
+             * the live service; the court and year are always compared on the hits instead.
+             */
+            private boolean searchFilters = false;
         }
     }
 

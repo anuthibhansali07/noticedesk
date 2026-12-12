@@ -297,9 +297,8 @@ final class V7LiveRig {
         noticeMap.put("notice_id", noticeId);
         noticeMap.put("tenant_id", TENANT);
         noticeMap.put("document_type", docType);
-        if (ref != null) noticeMap.put("notice_number", ref);
-        if (date != null) noticeMap.put("issue_date", date);
-        if (section != null) noticeMap.put("section", section);
+        // section, notice number, date, period, FY, authority and due date are read from the text inside the pipeline
+        // (NoticeHeaderReader, the same reading the website's draft run uses); the triage label is the stored fallback
 
         UUID noticeUuid = noticeUuid(noticeId);
         // issue_matches.notice_id references notices: create the synthetic notice row first. A notice whose
@@ -340,6 +339,11 @@ final class V7LiveRig {
             return new NoticeOutcome("ABORTED", spent, true, e.getMessage(), null, null);
         }
         if (extraChecks != null && !extraChecks.isEmpty()) result = withExtraChecks(result, extraChecks);
+        // one issue_matches row per issue, as the website's draft run stores them (restored values when anonymised)
+        List<IssueMatchRecord> matchRows = new ArrayList<>();
+        for (IssueMatchRecord m : result.issueMatches()) matchRows.add(restorer != null ? m.mapText(restorer) : m);
+        String notSaved = IssueMatchStore.saveInSavepoint(jdbc, om, TENANT, noticeUuid, null, matchRows);
+        if (notSaved != null) System.out.println("WARNING: issue matches not saved: " + notSaved);
 
         // Model cost per notice from every billed call (failed attempts and retries included)
         double matchingInr = ledger.totalInrSince(callCheckpoint, "matching").doubleValue();

@@ -94,6 +94,9 @@ public class IssueMatchingAgent {
      * holds the primary card's CLIENT facts the notice does not evidence, in the card's words, for the partner to
      * confirm with the client; empty before v3.2 and for status none. {@code parentIssueNo} (v3.4) is the
      * {@code issue_no} of the demand issue a consequential issue rides on; null for every other issue and before v3.4.
+     * {@code candidates} and {@code decidingFacts} (v4) are set only for status {@value #STATUS_UNSURE}: the 2 or 3 shown
+     * cards that plausibly fit (most likely first, each with its one-line reason) and the questions whose answer from the
+     * client's file settles the choice; such an issue has no primary card. Empty for every other status.
      */
     public record MatchedIssue(
             int issueNo,
@@ -107,12 +110,24 @@ public class IssueMatchingAgent {
             List<String> noticeParas,
             List<String> flags,
             List<String> clientFactsToConfirm,
-            Integer parentIssueNo
+            Integer parentIssueNo,
+            List<UnsureCandidate> candidates,
+            List<String> decidingFacts
     ) {
         public MatchedIssue {
             if (alternateCardIds == null) alternateCardIds = List.of();
             if (clientFactsToConfirm == null) clientFactsToConfirm = List.of();
+            if (candidates == null) candidates = List.of();
+            if (decidingFacts == null) decidingFacts = List.of();
             kind = normalizeKind(kind);
+        }
+
+        /** An issue without unsure candidates (the v3.4 to v3.7 shape; every status but unsure). */
+        public MatchedIssue(int issueNo, String status, String kind, List<String> cardIds, List<String> alternateCardIds, String why,
+                            List<String> notThisIfChecked, Map<String, Object> facts, List<String> noticeParas, List<String> flags,
+                            List<String> clientFactsToConfirm, Integer parentIssueNo) {
+            this(issueNo, status, kind, cardIds, alternateCardIds, why, notThisIfChecked, facts, noticeParas, flags,
+                    clientFactsToConfirm, parentIssueNo, List.of(), List.of());
         }
 
         /** An issue with client facts but no parent (the v3.2 / v3.3 shape). */
@@ -158,9 +173,89 @@ public class IssueMatchingAgent {
         /** The same issue with another facts map (the template variable step merges extracted values in). */
         public MatchedIssue withFacts(Map<String, Object> newFacts) {
             return new MatchedIssue(issueNo, status, kind, cardIds, alternateCardIds, why, notThisIfChecked,
-                    newFacts != null ? newFacts : Map.of(), noticeParas, flags, clientFactsToConfirm, parentIssueNo);
+                    newFacts != null ? newFacts : Map.of(), noticeParas, flags, clientFactsToConfirm, parentIssueNo, candidates,
+                    decidingFacts);
+        }
+
+        /** True for an issue the matcher could not decide between two or three shown cards (status unsure, v4). */
+        public boolean isUnsure() {
+            return STATUS_UNSURE.equalsIgnoreCase(status);
+        }
+
+        /** The same issue with other flags (everything else kept, unsure candidates included). */
+        public MatchedIssue withFlags(List<String> newFlags) {
+            return new MatchedIssue(issueNo, status, kind, cardIds, alternateCardIds, why, notThisIfChecked, facts, noticeParas,
+                    newFlags != null ? List.copyOf(newFlags) : List.of(), clientFactsToConfirm, parentIssueNo, candidates, decidingFacts);
+        }
+
+        /** The same issue renumbered (the code defect merge), unsure candidates kept. */
+        public MatchedIssue withNumbers(int newIssueNo, Integer newParentIssueNo) {
+            return new MatchedIssue(newIssueNo, status, kind, cardIds, alternateCardIds, why, notThisIfChecked, facts, noticeParas,
+                    flags, clientFactsToConfirm, newParentIssueNo, candidates, decidingFacts);
+        }
+
+        /** The same unsure issue with other candidates (the validity gate marks a candidate whose ready draft is not valid). */
+        public MatchedIssue withCandidates(List<UnsureCandidate> newCandidates) {
+            return new MatchedIssue(issueNo, status, kind, cardIds, alternateCardIds, why, notThisIfChecked, facts, noticeParas,
+                    flags, clientFactsToConfirm, parentIssueNo, newCandidates, decidingFacts);
+        }
+
+        /** The candidate card ids of an unsure issue, in order. */
+        public List<String> candidateIds() {
+            List<String> out = new ArrayList<>();
+            for (UnsureCandidate c : candidates) out.add(c.cardId());
+            return out;
         }
     }
+
+    /**
+     * One candidate of an unsure issue (v4): a shown card that plausibly fits, the matcher's one-line reason, and, when
+     * code found the card's ready draft outside its validity for the notice, why ({@code readyDraftNotValid}, else null).
+     */
+    public record UnsureCandidate(String cardId, String reason, String readyDraftNotValid) {
+        public UnsureCandidate {
+            reason = reason == null ? "" : reason.trim();
+        }
+
+        /** True when the candidate can be used: its ready draft (if it has one) is valid for the notice. */
+        public boolean usable() {
+            return readyDraftNotValid == null || readyDraftNotValid.isBlank();
+        }
+
+        public UnsureCandidate withReadyDraftNotValid(String why) {
+            return new UnsureCandidate(cardId, reason, why);
+        }
+    }
+
+    /** Match status: every DECISIVE fact of the chosen card is stated in the notice. */
+    public static final String STATUS_FULL = "full";
+    /** Match status: the chosen card fits part of the ground. */
+    public static final String STATUS_PARTIAL = "partial";
+    /** Match status: no card fits the ground. */
+    public static final String STATUS_NONE = "none";
+    /**
+     * Match status (v4): two or three shown cards plausibly fit and the notice does not state the fact that decides between
+     * them. No primary card; the candidates and the deciding facts are returned for a CA to choose. Never written.
+     */
+    public static final String STATUS_UNSURE = "unsure";
+    /** The statuses the matcher may answer (prompt v4). */
+    public static final Set<String> MATCHER_STATUSES = Set.of(STATUS_FULL, STATUS_PARTIAL, STATUS_NONE, STATUS_UNSURE);
+    /** Most candidates kept for an unsure issue; any beyond are dropped. */
+    static final int MAX_CANDIDATES = 3;
+    /**
+     * Issue flag ("unknown_status: &lt;raw&gt;"): the model answered a status that is none of {@link #MATCHER_STATUSES}; the
+     * issue is read as unsure when it names at least two shown cards, else as none.
+     */
+    public static final String FLAG_UNKNOWN_STATUS = "unknown_status";
+    /** Issue flag ("unsure_candidate_not_shown: NDK-xxx"): an unsure candidate the call did not show; it is dropped. */
+    public static final String FLAG_CANDIDATE_NOT_SHOWN = "unsure_candidate_not_shown";
+    /**
+     * Issue flag ("reduced_from_unsure: &lt;why&gt;"): an unsure answer left with fewer than two usable candidates; one left
+     * makes it partial on that card (written by the partial writer), none makes it none.
+     */
+    public static final String FLAG_REDUCED_FROM_UNSURE = "reduced_from_unsure";
+    /** Issue flag (informational): an unsure answer that named no deciding fact. */
+    public static final String FLAG_UNSURE_WITHOUT_DECIDING_FACTS = "unsure_without_deciding_facts";
 
     /**
      * {@code defect} for "defect" and {@code consequential} for "consequential" (any case, trimmed); everything else
@@ -227,11 +322,27 @@ public class IssueMatchingAgent {
             int cacheWriteTokens,
             Map<String, DefectCheck> defectChecks,
             Map<String, String> paraStance,
-            CardShortlister.Shortlist shortlist
+            CardShortlister.Shortlist shortlist,
+            com.noticedesk.api.service.matching.MatchingTelemetry telemetry
     ) {
         public MatchingResult {
             if (defectChecks == null) defectChecks = Map.of();
             if (paraStance == null) paraStance = Map.of();
+        }
+
+        /** A result without the matching telemetry (results not made by the agent's call, tests). */
+        public MatchingResult(MatchedNoticeInfo notice, List<MatchedIssue> issues, Map<String, List<Integer>> paraMap,
+                              List<String> missingOrDoubtful, List<String> flags, String catalogueHash,
+                              int inputTokens, int outputTokens, int cacheReadTokens, int cacheWriteTokens,
+                              Map<String, DefectCheck> defectChecks, Map<String, String> paraStance, CardShortlister.Shortlist shortlist) {
+            this(notice, issues, paraMap, missingOrDoubtful, flags, catalogueHash, inputTokens, outputTokens,
+                    cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist, null);
+        }
+
+        /** The same result with the matching step's measurements (Guardrail 4). */
+        public MatchingResult withTelemetry(com.noticedesk.api.service.matching.MatchingTelemetry newTelemetry) {
+            return new MatchingResult(notice, issues, paraMap, missingOrDoubtful, flags, catalogueHash, inputTokens,
+                    outputTokens, cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist, newTelemetry);
         }
 
         /** A result without a shortlist record (the v3.5 shape). */
@@ -263,19 +374,19 @@ public class IssueMatchingAgent {
         /** The same result with other issues (the template variable step merges extracted values into the facts). */
         public MatchingResult withIssues(List<MatchedIssue> newIssues) {
             return new MatchingResult(notice, newIssues, paraMap, missingOrDoubtful, flags, catalogueHash, inputTokens,
-                    outputTokens, cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist);
+                    outputTokens, cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist, telemetry);
         }
 
         /** The same result with another notice block (header facts set by code after matching). */
         public MatchingResult withNotice(MatchedNoticeInfo newNotice) {
             return new MatchingResult(newNotice, issues, paraMap, missingOrDoubtful, flags, catalogueHash, inputTokens,
-                    outputTokens, cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist);
+                    outputTokens, cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist, telemetry);
         }
 
         /** The same result with other issues and paragraph map (the code defect merge renumbers the issues). */
         public MatchingResult withIssues(List<MatchedIssue> newIssues, Map<String, List<Integer>> newParaMap) {
             return new MatchingResult(notice, newIssues, newParaMap, missingOrDoubtful, flags, catalogueHash, inputTokens,
-                    outputTokens, cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist);
+                    outputTokens, cacheReadTokens, cacheWriteTokens, defectChecks, paraStance, shortlist, telemetry);
         }
     }
 
@@ -335,9 +446,91 @@ public class IssueMatchingAgent {
     public static final String PROMPT_VERSION = "issue_matching_v3_7";
     /** Prompt resource under {@code prompts/} ({@code issue_matching_v3.md} is edited in place for the v3.x versions). */
     public static final String PROMPT_FILE = "issue_matching_v3";
+    /**
+     * Version of the v4 prompt (the default, {@code matching.prompt}): the passages that forced a pick between sibling
+     * cards are replaced by status {@value #STATUS_UNSURE} (2 or 3 candidates with a reason each and the deciding facts as
+     * questions for a CA, no primary card) whenever the fact that decides between them is not in the notice; full needs
+     * every DECISIVE fact of the chosen card stated in the notice; no card is preferred for being first, more general or
+     * more specific. The user message also carries the objections the code counted in the notice.
+     */
+    public static final String PROMPT_VERSION_V4 = "issue_matching_v4_0";
+    /** Prompt resource of v4 under {@code prompts/}. */
+    public static final String PROMPT_FILE_V4 = "issue_matching_v4";
+
+    /**
+     * The prompt file in use: {@code matching.prompt} (env MATCHING_PROMPT) when it names v3 or v4, else v4 (the default).
+     */
+    public String promptFile() {
+        String configured = properties != null && properties.getMatching() != null ? properties.getMatching().getPrompt() : null;
+        String c = configured == null ? "" : configured.trim().toLowerCase(Locale.ROOT).replaceAll("\\.md$", "");
+        if (c.equals(PROMPT_FILE) || c.equals("v3")) return PROMPT_FILE;
+        if (!c.isEmpty() && !c.equals(PROMPT_FILE_V4) && !c.equals("v4")) {
+            log.warn("matching.prompt '{}' is neither {} nor {}: {} is used", configured, PROMPT_FILE, PROMPT_FILE_V4, PROMPT_FILE_V4);
+        }
+        return PROMPT_FILE_V4;
+    }
+
+    /** The version of the prompt in use ({@link #PROMPT_VERSION} for v3, {@link #PROMPT_VERSION_V4} for v4). */
+    public String promptVersion() {
+        return PROMPT_FILE.equals(promptFile()) ? PROMPT_VERSION : PROMPT_VERSION_V4;
+    }
+
+    /** True when the v4 prompt is in use (unsure answers, the objections block in the user message). */
+    boolean v4() {
+        return PROMPT_FILE_V4.equals(promptFile());
+    }
+
+    /** The instruction line under the objections block of the user message (v4). */
+    public static final String OBJECTIONS_INSTRUCTION = "Every listed objection must be accounted for by an issue (name its label or"
+            + " paragraphs in that issue's notice_paras or why), including consequential demands such as interest, penalty and late"
+            + " fee clauses, which may be grouped into one `consequential` issue per kind when the notice treats them together.";
+
+    /**
+     * The objections the code counted in the notice ({@link com.noticedesk.api.service.matching.NoticeObjections}) as a short
+     * block for the user message: one line per objection with its label as written, its paragraphs, its heading and its
+     * amounts by kind, then {@link #OBJECTIONS_INSTRUCTION}. Empty when the code counted nothing (the block is then omitted).
+     */
+    public static String objectionsBlock(com.noticedesk.api.service.matching.NoticeObjections.Reading reading) {
+        if (reading == null || !reading.found()) return "";
+        StringBuilder sb = new StringBuilder("OBJECTIONS COUNTED BY CODE IN THIS NOTICE (").append(reading.objections().size()).append("):\n");
+        for (com.noticedesk.api.service.matching.NoticeObjections.Objection o : reading.objections()) {
+            sb.append("- ").append(o.label());
+            if (!o.paras().isEmpty()) sb.append(" | ").append(o.parasText());
+            if (o.title() != null && !o.title().isBlank()) sb.append(" | \"").append(o.title().replaceAll("\\s+", " ").trim()).append('"');
+            sb.append(" | ").append(o.amountsText()).append('\n');
+        }
+        return sb.append(OBJECTIONS_INSTRUCTION).toString();
+    }
 
     /** Issue flag: the primary card id is not in the active catalogue (the issue is downgraded to {@code none}). */
     public static final String FLAG_UNKNOWN_CARD_ID = "unknown_card_id";
+    /**
+     * Issue flag ("card_not_shown: NDK-xxx"): the matcher chose a primary card that was not in the shortlist sent in that
+     * call (or, with the shortlist off, not in the catalogue). The issue is downgraded to {@code none} and the rejected id
+     * is kept after the colon (stored in issue_matches.rejected_card_id). No retry call is made.
+     */
+    public static final String FLAG_CARD_NOT_SHOWN = "card_not_shown";
+
+    /**
+     * The card ids the matching call showed the model: the shortlist's full cards and its titles-only siblings (the
+     * prompt names those by title and allows them as alternates), or the whole catalogue when no shortlist narrower than
+     * the catalogue was rendered (shortlist off, or level full).
+     */
+    static Set<String> shownCardIds(CardShortlister.Shortlist shortlist, Set<String> catalogueIds) {
+        if (shortlist == null || shortlist.isFull()) return catalogueIds;
+        Set<String> shown = new HashSet<>(shortlist.cardIds());
+        shown.addAll(shortlist.titlesOnlyIds());
+        return shown;
+    }
+
+    /** The card id a {@link #FLAG_CARD_NOT_SHOWN} issue flag names, or null when the flag list has none. */
+    public static String rejectedCardId(List<String> flags) {
+        for (String f : flags != null ? flags : List.<String>of()) {
+            if (f != null && f.startsWith(FLAG_CARD_NOT_SHOWN + ":")) return f.substring(FLAG_CARD_NOT_SHOWN.length() + 1).trim();
+        }
+        return null;
+    }
+
     /** Issue flag: status full / partial returned without a primary card (prompt self-check 3). */
     public static final String FLAG_HEDGED = "hedged";
     /** Issue flag (informational): a visible-defect ground (kind {@code defect}) that no catalogue card covers (status {@code none}). */
@@ -449,6 +642,84 @@ public class IssueMatchingAgent {
      */
     public MatchingResult matchNoticeWithOcrText(String fullOcrText, String noticeType, UUID tenantId, UUID noticeId,
                                                  NoticeCallBudget budget) {
+        // the calls of this notice's title pass and matching call, logged on this thread (Guardrail 4: matching is measured)
+        ApiUsageLogService.Capture capture = null;
+        try {
+            capture = apiUsageLogService != null ? apiUsageLogService.startCapture() : null;
+        } catch (RuntimeException e) {
+            log.warn("matching usage capture not started: {}", e.getMessage());
+        }
+        Timings timings = new Timings();
+        try {
+            MatchingResult r = match(fullOcrText, noticeType, tenantId, noticeId, budget, timings);
+            return withTelemetry(r, capture, timings);
+        } finally {
+            if (capture != null) capture.close();
+        }
+    }
+
+    /** Durations and settings of this notice's calls, filled while matching (read for the telemetry). */
+    static final class Timings {
+        long titlePassMs;
+        boolean titlePassRan;
+        long matchingMs;
+        int matchingAttempts;
+        Integer matchingMaxTokens;
+        List<IssueCard> cards = List.of();
+        String text = "";
+    }
+
+    /**
+     * The result with its {@link com.noticedesk.api.service.matching.MatchingTelemetry}: the shortlist's label scores and
+     * cutoffs, and the title pass and matching call measured from the calls captured on this thread. Never fails the
+     * matching: on any error the result is returned without telemetry (the pipeline then records a warning).
+     */
+    private MatchingResult withTelemetry(MatchingResult r, ApiUsageLogService.Capture capture, Timings t) {
+        if (r == null) return null;
+        try {
+            List<ApiUsageLogService.UsageCall> calls = capture != null ? capture.calls() : List.of();
+            com.noticedesk.api.service.matching.MatchingTelemetry.CallLog title = null;
+            if (t.titlePassRan) {
+                String key = ShortlistTitleAgent.AGENT_KEY;
+                title = com.noticedesk.api.service.matching.MatchingTelemetry.CallLog.of(key, calls,
+                        shortlistTitleAgent != null ? shortlistTitleAgent.model() : null, null, 0,
+                        properties.maxTokensForAgent(key, false), properties.getLlm().effortForAgent(key), t.titlePassMs, apiUsageLogService);
+            }
+            String modelName = "stub".equalsIgnoreCase(properties.getLlm().providerForAgent("matching"))
+                    ? com.noticedesk.api.service.llm.StubLlmProvider.MODEL : properties.getLlm().getModelMatching();
+            com.noticedesk.api.service.matching.MatchingTelemetry.CallLog matching =
+                    com.noticedesk.api.service.matching.MatchingTelemetry.CallLog.of("matching", calls, modelName,
+                            new int[]{r.inputTokens(), r.outputTokens(), r.cacheReadTokens(), r.cacheWriteTokens()}, t.matchingAttempts,
+                            t.matchingMaxTokens, properties.getLlm().effortForAgent("matching"), t.matchingMs, apiUsageLogService);
+            Map<String, Double> scores = Map.of();
+            if (r.shortlist() != null) {
+                List<IssueCard> shown = new ArrayList<>(r.shortlist().cards());
+                shown.addAll(r.shortlist().titlesOnly());
+                scores = CardShortlister.scores(t.cards, shown, t.text);
+            }
+            Map<String, Object> cutoffs = new LinkedHashMap<>();
+            cutoffs.put("prompt", promptVersion());
+            cutoffs.put("shortlist_enabled", shortlistEnabled());
+            cutoffs.put("ai_titles", shortlistAiEnabled());
+            cutoffs.put("ai_required", shortlistAiRequired());
+            CardShortlister.Options o = shortlistOptions();
+            cutoffs.put("relative_cutoff", o.relativeCutoff());
+            cutoffs.put("min_cards", o.minCards());
+            cutoffs.put("relative_cutoff_with_ai", o.relativeCutoffWithAi());
+            cutoffs.put("min_cards_with_ai", o.minCardsWithAi());
+            cutoffs.put("min_cards_floor", CardShortlister.MIN_CARDS);
+            if (properties.getMatching() != null && properties.getMatching().getShortlist() != null) {
+                cutoffs.put("title_max_cards", properties.getMatching().getShortlist().getTitleMaxCards());
+            }
+            return r.withTelemetry(new com.noticedesk.api.service.matching.MatchingTelemetry(title, matching, scores, cutoffs));
+        } catch (RuntimeException e) {
+            log.warn("matching telemetry not built: {}", e.toString());
+            return r;
+        }
+    }
+
+    private MatchingResult match(String fullOcrText, String noticeType, UUID tenantId, UUID noticeId, NoticeCallBudget budget,
+                                 Timings timings) {
         // approved learned-library entries are appended only with catalogue.include-learned=true
         List<IssueCard> cards = CatalogueService.withLearned(catalogueService.getActiveCards(), catalogueService.learnedCardsForMatching());
         String fullCatalogueText = catalogueService.renderCatalogueCompactText(cards);
@@ -460,7 +731,12 @@ public class IssueMatchingAgent {
         Set<String> titlesOnlyIds = Set.of();
         if (shortlistOn) {
             String text = fullOcrText != null ? fullOcrText : "";
+            long t0 = System.nanoTime();
+            timings.titlePassRan = shortlistAiEnabled() && shortlistTitleAgent != null && shortlistTitleAgent.available();
             shortlist = buildShortlist(cards, noticeType, text, noticeId, budget);
+            timings.titlePassMs = (System.nanoTime() - t0) / 1_000_000;
+            timings.cards = cards;
+            timings.text = text;
             if (!shortlist.isFull()) {
                 compactCatalogueText = catalogueService.renderShortlistText(shortlist.cards(), shortlist.titlesOnly());
                 titlesOnlyIds = new HashSet<>(shortlist.titlesOnlyIds());
@@ -481,14 +757,18 @@ public class IssueMatchingAgent {
         for (IssueCard card : cards) {
             validCardIds.add(card.cardId());
         }
+        // what this call showed the model: the shortlist (full cards and the titles-only siblings), else the catalogue
+        Set<String> shownCardIds = shownCardIds(shortlist, validCardIds);
 
         LlmProvider llm = llmFactory.getLlmForAgent("matching");
         // the stub provider answers with a canned result under its own (zero-priced) model name
         String modelName = "stub".equalsIgnoreCase(properties.getLlm().providerForAgent("matching"))
                 ? com.noticedesk.api.service.llm.StubLlmProvider.MODEL : properties.getLlm().getModelMatching();
 
-        String promptTemplate = loadPromptTemplate();
-        String noticePart = "NOTICE TYPE FROM TRIAGE: " + noticeType + "\n\nFULL NOTICE OCR TEXT:\n" + fullOcrText;
+        String promptFile = promptFile();
+        String promptTemplate = loadPromptTemplate(promptFile);
+        // v4: the objections the code counted go in the per-call user message (never the cached system prompt)
+        String noticePart = noticePart(promptFile, noticeType, fullOcrText);
         String systemPrompt;
         String userPrompt;
         if (shortlist != null && !shortlist.isFull()) {
@@ -511,6 +791,8 @@ public class IssueMatchingAgent {
         JsonNode jsonNode = null;
         String validationError = null;
 
+        long matchStart = System.nanoTime();
+        try {
         for (int attempt = 1; attempt <= 2; attempt++) {
             String activeUserPrompt = userPrompt;
             if (attempt == 2 && validationError != null && !raiseCap) {
@@ -518,6 +800,7 @@ public class IssueMatchingAgent {
                         + validationError + ". Ensure you output STRICT JSON with all required fields.";
             }
             int maxTokens = properties.getLlm().maxTokensForAgent("matching", raiseCap);
+            timings.matchingMaxTokens = maxTokens;
             jsonNode = null;
 
             // hard cap: worst case of exactly this call (prompt and max_tokens as sent) must fit the budget;
@@ -531,6 +814,7 @@ public class IssueMatchingAgent {
                         totalCacheReadTokens, totalCacheWriteTokens);
             }
 
+            timings.matchingAttempts = attempt;
             try {
                 response = llm.generateWithEffort(systemPrompt, activeUserPrompt, modelName, maxTokens, effort, true);
             } catch (LlmFatalException e) {
@@ -602,6 +886,9 @@ public class IssueMatchingAgent {
             validationError = "JSON missing required 'notice' or 'issues' keys";
             outcome(attempt, false, "invalid_output");
         }
+        } finally {
+            timings.matchingMs = (System.nanoTime() - matchStart) / 1_000_000;
+        }
 
         if (jsonNode == null || validationError != null) {
             log.error("matching_failed_all_attempts noticeId={} error={}", noticeId, validationError);
@@ -648,15 +935,76 @@ public class IssueMatchingAgent {
 
                     List<String> issueFlags = new ArrayList<>();
 
-                    // Unknown primary card -> the issue becomes "none" + flag unknown_card_id (as before)
+                    // v4: the status set (full / partial / none / unsure); an unknown status is unsure when it names at least
+                    // two shown cards, else none, with a flag (never a failure)
+                    List<UnsureCandidate> candidates = List.of();
+                    List<String> decidingFacts = List.of();
+                    String normalized = status == null ? STATUS_NONE : status.trim().toLowerCase(Locale.ROOT);
+                    if (normalized.isEmpty()) normalized = STATUS_NONE;
+                    if (!MATCHER_STATUSES.contains(normalized)) {
+                        long named = readCandidates(issueNode, choice).stream().map(UnsureCandidate::cardId)
+                                .filter(shownCardIds::contains).distinct().count();
+                        log.warn("Issue #{}: unknown status '{}' read as {}", issueNo, status, named >= 2 ? STATUS_UNSURE : STATUS_NONE);
+                        issueFlags.add(FLAG_UNKNOWN_STATUS + ": " + status.trim());
+                        normalized = named >= 2 ? STATUS_UNSURE : STATUS_NONE;
+                        if (STATUS_NONE.equals(normalized) && choice.primary() != null) {
+                            // no card for status none: the named card is kept as an alternate
+                            List<String> alts = new ArrayList<>(List.of(choice.primary()));
+                            alts.addAll(choice.alternates());
+                            choice = new CardChoice(null, alts);
+                        }
+                    }
+                    status = normalized;
+                    if (STATUS_UNSURE.equals(status)) {
+                        List<UnsureCandidate> named = readCandidates(issueNode, choice);
+                        List<UnsureCandidate> shown = new ArrayList<>();
+                        List<String> notShown = new ArrayList<>();
+                        for (UnsureCandidate c : named) {
+                            if (!shownCardIds.contains(c.cardId())) {
+                                if (!notShown.contains(c.cardId())) {
+                                    notShown.add(c.cardId());
+                                    issueFlags.add(FLAG_CANDIDATE_NOT_SHOWN + ": " + c.cardId());
+                                }
+                                continue;
+                            }
+                            if (shown.stream().anyMatch(x -> x.cardId().equals(c.cardId())) || shown.size() >= MAX_CANDIDATES) continue;
+                            shown.add(c);
+                        }
+                        decidingFacts = readDecidingFacts(issueNode);
+                        if (shown.size() >= 2) {
+                            candidates = List.copyOf(shown);
+                            choice = new CardChoice(null, List.of());
+                            if (decidingFacts.isEmpty()) issueFlags.add(FLAG_UNSURE_WITHOUT_DECIDING_FACTS);
+                        } else {
+                            String why0 = !notShown.isEmpty() ? String.join(", ", notShown) + (notShown.size() == 1 ? " was" : " were")
+                                    + " not shown to the matcher" : "the matcher named " + (named.isEmpty() ? "no candidate" : "one candidate only");
+                            if (shown.size() == 1) {
+                                String only = shown.get(0).cardId();
+                                status = STATUS_PARTIAL;
+                                choice = new CardChoice(only, List.of());
+                                issueFlags.add(FLAG_REDUCED_FROM_UNSURE + ": " + why0 + "; partial on " + only);
+                            } else {
+                                status = STATUS_NONE;
+                                choice = new CardChoice(null, List.of());
+                                issueFlags.add(FLAG_REDUCED_FROM_UNSURE + ": " + why0 + "; no usable candidate");
+                            }
+                            decidingFacts = List.of();
+                            log.warn("Issue #{}: unsure reduced to {} ({})", issueNo, status, why0);
+                        }
+                    }
+
+                    // A primary card the call did not show -> the issue becomes "none" + flag card_not_shown (with the
+                    // rejected id); one not in the catalogue at all also keeps the flag unknown_card_id (as before)
                     List<String> primary = new ArrayList<>();
                     if (choice.primary() != null) {
-                        if (validCardIds.contains(choice.primary())) {
+                        if (shownCardIds.contains(choice.primary())) {
                             primary.add(choice.primary());
                         } else {
-                            log.warn("Issue #{}: Unknown card_id '{}' returned by LLM. Downgrading issue to 'none'.", issueNo, choice.primary());
+                            log.warn("Issue #{}: card_id '{}' returned by the matcher was not shown to it{}; downgrading issue to 'none'.",
+                                    issueNo, choice.primary(), validCardIds.contains(choice.primary()) ? "" : " (not in the catalogue)");
                             status = "none";
-                            issueFlags.add(FLAG_UNKNOWN_CARD_ID);
+                            if (!validCardIds.contains(choice.primary())) issueFlags.add(FLAG_UNKNOWN_CARD_ID);
+                            issueFlags.add(FLAG_CARD_NOT_SHOWN + ": " + choice.primary());
                         }
                     }
 
@@ -671,8 +1019,9 @@ public class IssueMatchingAgent {
                     List<String> alternates = new ArrayList<>();
                     for (String alt : choice.alternates()) {
                         if (alternates.size() >= MAX_ALTERNATES) break;
-                        if (!validCardIds.contains(alt)) {
-                            log.info("Issue #{}: unknown alternate card_id '{}' dropped", issueNo, alt);
+                        if (!shownCardIds.contains(alt)) {
+                            log.info("Issue #{}: alternate card_id '{}' dropped (not shown to the matcher in this call{})", issueNo, alt,
+                                    validCardIds.contains(alt) ? "" : "; not in the catalogue");
                         } else if (!alt.equals(choice.primary()) && !alternates.contains(alt)) {
                             alternates.add(alt);
                         }
@@ -695,7 +1044,8 @@ public class IssueMatchingAgent {
                         issueFlags.add(FLAG_PARTIAL_ON_CLIENT_FACT);
                     }
 
-                    issues.add(new MatchedIssue(issueNo, status, kind, primary, alternates, why, notThisIf, facts, noticeParas, issueFlags, clientFacts, parentIssueNo));
+                    issues.add(new MatchedIssue(issueNo, status, kind, primary, alternates, why, notThisIf, facts, noticeParas, issueFlags,
+                            clientFacts, parentIssueNo, candidates, decidingFacts));
                 }
             }
 
@@ -778,6 +1128,48 @@ public class IssueMatchingAgent {
         String primary = ids.isEmpty() ? null : ids.get(0);
         if (ids.size() > 1) alternates.addAll(ids.subList(1, ids.size()));
         return new CardChoice(primary, alternates);
+    }
+
+    /**
+     * The candidates of an unsure (or unknown-status) issue as the model named them, in order, duplicates kept for the
+     * caller: the v4 {@code candidates} array (objects with {@code card_id} / {@code id} and {@code why} / {@code reason},
+     * or bare ids), else the {@code card_id} followed by the {@code alternates} (no reasons).
+     */
+    static List<UnsureCandidate> readCandidates(JsonNode issueNode, CardChoice choice) {
+        List<UnsureCandidate> out = new ArrayList<>();
+        JsonNode node = issueNode.path("candidates");
+        if (node.isArray()) {
+            for (JsonNode c : node) {
+                if (c == null) continue;
+                if (c.isTextual()) {
+                    String id = cleanId(c);
+                    if (id != null) out.add(new UnsureCandidate(id, "", null));
+                } else if (c.isObject()) {
+                    String id = cleanId(c.has("card_id") ? c.path("card_id") : c.path("id"));
+                    String reason = c.has("why") ? c.path("why").asText("") : c.path("reason").asText("");
+                    if (id != null) out.add(new UnsureCandidate(id, reason, null));
+                }
+            }
+        }
+        if (!out.isEmpty()) return out;
+        if (choice != null) {
+            if (choice.primary() != null) out.add(new UnsureCandidate(choice.primary(), "", null));
+            for (String a : choice.alternates()) out.add(new UnsureCandidate(a, "", null));
+        }
+        return out;
+    }
+
+    /** The v4 {@code deciding_facts} of an unsure issue: non-blank text entries, trimmed, in order (a single text is one). */
+    static List<String> readDecidingFacts(JsonNode issueNode) {
+        JsonNode node = issueNode.path("deciding_facts");
+        List<String> out = new ArrayList<>();
+        if (node.isTextual() && !node.asText().isBlank()) out.add(node.asText().trim());
+        if (node.isArray()) {
+            for (JsonNode f : node) {
+                if (f != null && f.isTextual() && !f.asText().isBlank()) out.add(f.asText().trim());
+            }
+        }
+        return List.copyOf(out);
     }
 
     /**
@@ -917,15 +1309,38 @@ public class IssueMatchingAgent {
         if (apiUsageLogService != null) apiUsageLogService.reportOutcome("matching", attempt, usable, reason);
     }
 
-    private String loadPromptTemplate() {
+    private static String loadPromptTemplate(String file) {
         try {
-            ClassPathResource resource = new ClassPathResource("prompts/" + PROMPT_FILE + ".md", IssueMatchingAgent.class.getClassLoader());
+            ClassPathResource resource = new ClassPathResource("prompts/" + file + ".md", IssueMatchingAgent.class.getClassLoader());
             try (InputStream is = resource.getInputStream()) {
                 return new String(is.readAllBytes(), StandardCharsets.UTF_8);
             }
         } catch (Exception e) {
-            log.error("Failed to load " + PROMPT_FILE + ".md prompt resource", e);
+            log.error("Failed to load " + file + ".md prompt resource", e);
             return "Compare notice OCR text against issue cards and return JSON.";
         }
+    }
+
+    /**
+     * The notice part of the user message: with the v4 prompt the objections block first (when the code counted any), then
+     * the triage type and the full notice text.
+     */
+    static String noticePart(String promptFile, String noticeType, String fullOcrText) {
+        String objections = PROMPT_FILE_V4.equals(promptFile)
+                ? objectionsBlock(com.noticedesk.api.service.matching.NoticeObjections.read(fullOcrText)) : "";
+        return (objections.isEmpty() ? "" : objections + "\n\n")
+                + "NOTICE TYPE FROM TRIAGE: " + noticeType + "\n\nFULL NOTICE OCR TEXT:\n" + fullOcrText;
+    }
+
+    /**
+     * The system prompt and user message a matching call would send for this notice (rules, shortlist text and notice as
+     * given), with no call made: for the offline comparison of the v3 and v4 prompts. {@code shortlistText} null renders the
+     * catalogue-in-system-prompt shape.
+     */
+    public static String[] renderPrompts(String promptFile, String shortlistText, String noticeType, String fullOcrText) {
+        String rules = loadPromptTemplate(promptFile);
+        String noticePart = noticePart(promptFile, noticeType, fullOcrText);
+        return shortlistText != null ? new String[]{rules, shortlistText + "\n\n" + noticePart}
+                : new String[]{rules, noticePart};
     }
 }

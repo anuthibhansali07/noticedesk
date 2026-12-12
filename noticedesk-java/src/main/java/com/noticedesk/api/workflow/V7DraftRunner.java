@@ -273,6 +273,8 @@ public class V7DraftRunner {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 """
                 SELECT n.notice_id, n.matter_id, n.document_type, n.issue_date, n.financial_year,
+                       n.notice_number, n.due_date, n.authority,
+                       COALESCE(n.raw_extracted_json->>'section', n.raw_extracted_json->>'notice_section') AS stored_section,
                        c.legal_name, c.trade_name, c.pan, c.email, c.phone,
                        r.identifier_value, r.registration_type,
                        ib.ocr_text AS inbox_text
@@ -298,9 +300,16 @@ public class V7DraftRunner {
             text = docs.isEmpty() ? null : docs.get(0);
         }
         Object instructions = job.get("partner_instructions");
+        // the upload parse's facts are a fallback only: the pipeline reads the header (section, stage, number, dates,
+        // period, FY, authority) from the whole notice text first (NoticeHeaderReader). Its total demand is not passed.
+        Map<String, Object> stored = new LinkedHashMap<>();
+        stored.put("notice_number", str(row.get("notice_number")));
+        stored.put("reply_due_date", str(row.get("due_date")));
+        stored.put("authority", str(row.get("authority")));
         return new V7DraftPipelineService.DraftRequest(tenantId, noticeId, draftId, text, knownIdentifiers(row),
-                str(row.get("document_type")), null, str(row.get("issue_date")), str(row.get("financial_year")),
-                (String) job.get("tone"), instructions != null && !instructions.toString().isBlank() ? instructions.toString() : null);
+                str(row.get("document_type")), str(row.get("stored_section")), str(row.get("issue_date")),
+                str(row.get("financial_year")), (String) job.get("tone"),
+                instructions != null && !instructions.toString().isBlank() ? instructions.toString() : null, stored);
     }
 
     /** The client's identifiers from the firm's records: anonymised wherever they appear, never sent to a model. */
@@ -364,7 +373,15 @@ public class V7DraftRunner {
                 """, p);
         if (updated != 1) throw new IllegalStateException("draft row " + draftId + " is no longer generating");
 
-        draftCheckService.persistDraftFlags(tenantId, noticeId, draftId, r.checkResults());
+        // one issue_matches row per issue, restored text only; a failure never fails the draft but is a warning finding
+        List<com.noticedesk.api.model.matching.DraftCheckResult> checks = new ArrayList<>(
+                r.checkResults() != null ? r.checkResults() : List.of());
+        com.noticedesk.api.model.matching.DraftCheckResult notSaved = storeIssueMatches(tenantId, noticeId, draftId, outcome);
+        if (notSaved != null) checks.add(notSaved);
+        // the matching log (Guardrail 4), restored values only; a failure is a warning, never a failed draft
+        com.noticedesk.api.model.matching.DraftCheckResult logNotSaved = storeMatchingLog(tenantId, noticeId, draftId, outcome);
+        if (logNotSaved != null) checks.add(logNotSaved);
+        draftCheckService.persistDraftFlags(tenantId, noticeId, draftId, checks);
         service.pipeline().persistAiIssueSections(tenantId, noticeId, draftId, r.aiIssueSections());
         for (VerifiedCitation vc : r.citations()) {
             Map<String, Object> cp = new HashMap<>();
@@ -389,11 +406,68 @@ public class V7DraftRunner {
         if (findingsService != null) {
             // the checks' findings, plus leftover anonymisation tokens checked on the restored text, and the context the
             // checks need to run again when the text is edited
-            findingsService.storeForNewDraft(tenantId, noticeId, draftId, r.checkResults(),
+            findingsService.storeForNewDraft(tenantId, noticeId, draftId, checks,
                     com.noticedesk.api.service.findings.DraftFindingsService.toSections(sections), r.checkContext());
         }
         jdbc.update("UPDATE notices SET lifecycle_status = 'in_progress' WHERE notice_id = :nid AND lifecycle_status = 'issued'",
                 Map.of("nid", noticeId));
+    }
+
+    /** Check name of the warning raised when the run's issue matches could not be stored. */
+    public static final String CHECK_ISSUE_MATCHES_NOT_SAVED = "FLAG_ISSUE_MATCHES_NOT_SAVED";
+
+    /**
+     * Stores the run's issue matches (restored) inside a savepoint of the store transaction. Null when stored (or there
+     * are none), else the warning check row for the draft's findings; the draft is stored either way.
+     */
+    com.noticedesk.api.model.matching.DraftCheckResult storeIssueMatches(UUID tenantId, UUID noticeId, UUID draftId,
+                                                                          DraftOutcome outcome) {
+        List<com.noticedesk.api.service.IssueMatchRecord> records = outcome.restored().issueMatches();
+        if (records == null || records.isEmpty()) return null;
+        String reason = null;
+        AnonymisationMap map = outcome.notice() != null ? outcome.notice().map() : null;
+        for (com.noticedesk.api.service.IssueMatchRecord m : records) {
+            for (String t : m.texts()) {
+                if (V7DraftPipelineService.carriesPlaceholder(t, map)) {
+                    reason = "issue #" + m.issueNo() + " still carries an anonymisation placeholder after the real details were"
+                            + " put back, and placeholders are never stored";
+                    break;
+                }
+            }
+            if (reason != null) break;
+        }
+        if (reason == null) {
+            reason = com.noticedesk.api.service.IssueMatchStore.saveInSavepoint(jdbc, om, tenantId, noticeId, draftId, records);
+        }
+        if (reason == null) return null;
+        log.warn("v7_draft_issue_matches_not_saved draft_id={} reason={}", draftId, reason);
+        Map<String, Object> d = new LinkedHashMap<>();
+        d.put("flag", "warn:issue_matches_not_saved");
+        d.put("issues", records.size());
+        d.put("reason", reason);
+        return new com.noticedesk.api.model.matching.DraftCheckResult(CHECK_ISSUE_MATCHES_NOT_SAVED, "warn", false, d);
+    }
+
+    /**
+     * Stores the run's matching log (restored) inside a savepoint of the store transaction. Null when stored, or when the
+     * pipeline built none (it has already raised its warning); else the warning check row. Never throws.
+     */
+    com.noticedesk.api.model.matching.DraftCheckResult storeMatchingLog(UUID tenantId, UUID noticeId, UUID draftId, DraftOutcome outcome) {
+        Map<String, Object> logMap = outcome.restored().matchingLog();
+        if (logMap == null || logMap.isEmpty()) return null;
+        String reason;
+        try {
+            AnonymisationMap map = outcome.notice() != null ? outcome.notice().map() : null;
+            String json = om.writeValueAsString(logMap);
+            reason = V7DraftPipelineService.carriesPlaceholder(json, map)
+                    ? "the log still carries an anonymisation placeholder after the real details were put back, and placeholders are never stored"
+                    : com.noticedesk.api.service.MatchingLogStore.saveInSavepoint(jdbc, om, tenantId, noticeId, draftId, logMap);
+        } catch (Exception e) {
+            reason = e.getClass().getSimpleName() + (e.getMessage() != null ? ": " + e.getMessage() : "");
+        }
+        if (reason == null) return null;
+        log.warn("v7_draft_matching_log_not_saved draft_id={} reason={}", draftId, reason);
+        return com.noticedesk.api.service.V7DraftingPipelineService.matchingLogWarning("not saved: " + reason);
     }
 
     /** Marks the row failed with the reason (in its own transaction) and returns the 422 the website shows. */

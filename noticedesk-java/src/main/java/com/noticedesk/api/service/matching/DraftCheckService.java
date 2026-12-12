@@ -188,6 +188,34 @@ public class DraftCheckService {
             java.math.BigDecimal v = NoticeHeaderFacts.parseAmount(statedM.group(1));
             if (v != null) statedTotals.add(v.stripTrailingZeros());
         }
+        // the reply's total against the notice's own figure: the total it states, else the sum of its demand lines; the tax
+        // part is compared tax with tax (issue amounts against the demand clauses). A notice whose only lines are tax and
+        // which states no total keeps the comparison of the stated total with both tax sums.
+        DemandTotals.Reconciliation rec = DemandTotals.reconcile(noticeText);
+        boolean taxOnly = !rec.statedFound() && rec.byKind().keySet().stream().allMatch(k -> k == DemandTotals.AmountKind.TAX);
+        if (rec.printed() != null && !taxOnly) {
+            String expected = TemplateFillService.formatIndianCurrency(rec.printed());
+            // what the reply prints (the notice block's figure is the pipeline's working value, set to the same)
+            Set<java.math.BigDecimal> printedTotals = new LinkedHashSet<>();
+            Matcher printedM = STATED_TOTAL.matcher(fullReplyHtml);
+            while (printedM.find()) {
+                java.math.BigDecimal v = NoticeHeaderFacts.parseAmount(printedM.group(1));
+                if (v != null) printedTotals.add(v.stripTrailingZeros());
+            }
+            for (java.math.BigDecimal stated : printedTotals) {
+                if (DemandTotals.differ(stated, rec.printed())) {
+                    figuresConsistent = false;
+                    figureMismatches.add("Total demand " + TemplateFillService.formatIndianCurrency(stated) + " differs from "
+                            + (rec.statedFound() ? "the total the notice states " : "the sum of the notice's demand lines ") + expected);
+                }
+            }
+            if (DemandTotals.differ(issueSum, clauseTotal)) {
+                figuresConsistent = false;
+                figureMismatches.add("The tax in the sum of the issue amounts " + TemplateFillService.formatIndianCurrency(issueSum)
+                        + " differs from the tax in the notice's demand clauses " + TemplateFillService.formatIndianCurrency(clauseTotal));
+            }
+            statedTotals.clear();
+        }
         for (java.math.BigDecimal stated : statedTotals) {
             String shown = TemplateFillService.formatIndianCurrency(stated);
             if (DemandTotals.differ(stated, issueSum)) {
@@ -414,7 +442,17 @@ public class DraftCheckService {
      * matcher listed. Passes when the notice text yields no demand line (nothing to compare; noted in the details).
      */
     public DraftCheckResult demandCoverageCheck(List<AssembledSection> sections, String noticeText) {
-        List<DemandTotals.DemandLine> lines = DemandTotals.demandLines(noticeText);
+        return demandCoverageCheck(sections, noticeText, Set.of());
+    }
+
+    /**
+     * As {@link #demandCoverageCheck(List, String)}, leaving out the demand lines whose key is in {@code reportedElsewhere}:
+     * the lines that belong to an objection of the notice no issue covers ({@link #objectionCoverageCheck}), which reports
+     * them once with the objection.
+     */
+    public DraftCheckResult demandCoverageCheck(List<AssembledSection> sections, String noticeText, Set<String> reportedElsewhere) {
+        List<DemandTotals.DemandLine> lines = new ArrayList<>(DemandTotals.demandLines(noticeText));
+        if (reportedElsewhere != null && !reportedElsewhere.isEmpty()) lines.removeIf(l -> reportedElsewhere.contains(l.key()));
         StringBuilder answering = new StringBuilder();
         for (AssembledSection s : sections != null ? sections : List.<AssembledSection>of()) {
             if (ANSWERING_SECTIONS.contains(s.num()) && s.bodyHtml() != null) {
@@ -436,6 +474,143 @@ public class DraftCheckService {
         details.put("demand_lines", lines.size());
         details.put("unanswered", unanswered);
         return new DraftCheckResult(CHECK_DEMAND_LINES_ANSWERED, "block", unanswered.isEmpty(), details);
+    }
+
+    /** Check name of {@link #objectionCoverageCheck} (blocking, one finding per uncovered objection). */
+    public static final String CHECK_OBJECTIONS_COVERED = "CHECK_OBJECTIONS_COVERED";
+    /** Check name of the grouped warning: matcher issues that map to no objection the code found. */
+    public static final String CHECK_ISSUES_WITHOUT_OBJECTION = "CHECK_ISSUES_WITHOUT_OBJECTION";
+    /** Check name of the warning: the notice's objections could not be counted by code for this layout. */
+    public static final String CHECK_OBJECTIONS_COUNTED = "CHECK_OBJECTIONS_COUNTED";
+
+    /** Keys of an uncovered objection entry (pipeline, check context, finding details). */
+    public static final String OBJ_KEY = "key";
+    public static final String OBJ_LABEL = "label";
+    public static final String OBJ_TITLE = "title";
+    public static final String OBJ_PARAS = "paras";
+    public static final String OBJ_AMOUNTS = "amounts";
+    public static final String OBJ_MARKER = "marker";
+    public static final String OBJ_LINE_KEYS = "demand_line_keys";
+
+    /**
+     * Guardrail 1 (blocking): every objection the code counted in the notice that no matched issue covers. At generation
+     * each such objection has a marked gap in Section 04 and fails. After a CA edit it still fails while its gap marker
+     * is in the text, or when the marker was removed without a reply: the answering sections (04 to 07) must then name
+     * the objection's label ("Objection 7"), state one of its amounts, or carry its heading. Details: the objections
+     * still open (each with key, label, title, paragraphs, amounts, issue number, marker and the demand lines it stands for).
+     */
+    @SuppressWarnings("unchecked")
+    public DraftCheckResult objectionCoverageCheck(List<AssembledSection> sections, List<Map<String, Object>> uncovered) {
+        StringBuilder raw = new StringBuilder();
+        StringBuilder answering = new StringBuilder();
+        for (AssembledSection s : sections != null ? sections : List.<AssembledSection>of()) {
+            if (s.bodyHtml() == null) continue;
+            raw.append(s.bodyHtml()).append('\n');
+            if (ANSWERING_SECTIONS.contains(s.num())) {
+                answering.append(s.bodyHtml().replaceAll("<!--.*?-->", " ").replaceAll("<[^>]+>", " ")
+                        .replaceAll("\\[\\[[^\\]]*\\]\\]", " ")).append('\n');
+            }
+        }
+        String text = answering.toString();
+        String norm = ObjectionCoverage.normalise(text);
+        List<Map<String, Object>> open = new ArrayList<>();
+        for (Map<String, Object> o : uncovered != null ? uncovered : List.<Map<String, Object>>of()) {
+            Object marker = o.get(OBJ_MARKER);
+            boolean markerLeft = marker != null && raw.indexOf(marker.toString()) >= 0;
+            if (markerLeft || !answered(text, norm, o)) open.add(o);
+        }
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("uncovered", open);
+        return new DraftCheckResult(CHECK_OBJECTIONS_COVERED, "block", open.isEmpty(), details);
+    }
+
+    /** Fewest words of reply text under an unsure issue's heading for {@link #unsureResolvedCheck} to count it as written. */
+    public static final int MIN_UNSURE_REPLY_WORDS = 12;
+
+    /**
+     * Phase A4 (blocking, one finding per unsure issue): an issue the matcher could not decide between two or three cards
+     * is never written; it fails while its gap marker is anywhere in the text, or while the part of Section 04 (Section 07
+     * for a defect) under its "Issue #N" heading holds fewer than {@link #MIN_UNSURE_REPLY_WORDS} words of reply text
+     * (markers, tags and the paragraph number left out). Details: the unsure issues still open (each with issue number,
+     * candidates, deciding facts and marker).
+     */
+    public DraftCheckResult unsureResolvedCheck(List<AssembledSection> sections, List<Map<String, Object>> unsure) {
+        StringBuilder raw = new StringBuilder();
+        for (AssembledSection s : sections != null ? sections : List.<AssembledSection>of()) {
+            if (s.bodyHtml() != null) raw.append(s.bodyHtml()).append('\n');
+        }
+        List<Map<String, Object>> open = new ArrayList<>();
+        for (Map<String, Object> u : unsure != null ? unsure : List.<Map<String, Object>>of()) {
+            Object marker = u.get(UnsureIssues.U_MARKER);
+            boolean markerLeft = marker != null && raw.indexOf(marker.toString()) >= 0;
+            Object no = u.get(UnsureIssues.U_ISSUE_NO);
+            boolean written = no != null && (replyWords(getSectionHtml(sections, 4), no.toString()) >= MIN_UNSURE_REPLY_WORDS
+                    || replyWords(getSectionHtml(sections, 7), no.toString()) >= MIN_UNSURE_REPLY_WORDS);
+            if (markerLeft || !written) open.add(u);
+        }
+        Map<String, Object> details = new LinkedHashMap<>();
+        details.put("unsure", open);
+        return new DraftCheckResult(UnsureIssues.CHECK_UNSURE_RESOLVED, "block", open.isEmpty(), details);
+    }
+
+    /**
+     * Words of reply text in {@code html} under the heading that names "Issue #n" (an h3 starting with it), up to the next
+     * heading; without such a heading, after the first mention of "Issue #n". 0 when the issue is not named at all.
+     */
+    static int replyWords(String html, String issueNo) {
+        if (html == null || html.isEmpty()) return 0;
+        String id = "Issue #" + Pattern.quote(issueNo) + "(?![0-9])";
+        Matcher h = Pattern.compile("<h3>\\s*" + id + "[^<]*</h3>").matcher(html);
+        int from;
+        if (h.find()) {
+            from = h.end();
+        } else {
+            Matcher m = Pattern.compile(id).matcher(html);
+            if (!m.find()) return 0;
+            from = m.end();
+        }
+        int next = html.indexOf("<h3", from);
+        String body = html.substring(from, next >= 0 ? next : html.length())
+                .replaceAll("<!--.*?-->", " ").replaceAll("\\[\\[[^\\]]*\\]\\]", " ").replaceAll("<[^>]+>", " ");
+        int words = 0;
+        for (String w : body.trim().split("\\s+")) if (w.matches(".*\\p{L}.*")) words++;
+        return words;
+    }
+
+    /** True when the answering text names the objection's label, states one of its amounts, or carries its heading. */
+    private static boolean answered(String text, String norm, Map<String, Object> o) {
+        Object label = o.get(OBJ_LABEL);
+        if (label != null && !label.toString().isBlank()) {
+            String l = ObjectionCoverage.normalise(label.toString());
+            if (!l.isEmpty() && Pattern.compile("(?<![\\p{L}\\p{N}])" + Pattern.quote(l) + "(?![\\p{N}])").matcher(norm).find()) return true;
+        }
+        if (o.get(OBJ_AMOUNTS) instanceof List<?> amounts) {
+            for (Object a : amounts) {
+                java.math.BigDecimal v = NoticeHeaderFacts.parseAmount(a);
+                if (v != null && v.signum() > 0 && DemandTotals.mentionsAmount(text, v)) return true;
+            }
+        }
+        Object title = o.get(OBJ_TITLE);
+        if (title != null) {
+            String t = ObjectionCoverage.normalise(title.toString());
+            if (t.split(" ").length >= 3 && norm.contains(t)) return true;
+        }
+        return false;
+    }
+
+    /** The demand-line keys of the objections {@link #objectionCoverageCheck} still reports (left out of the demand-lines check). */
+    @SuppressWarnings("unchecked")
+    public static Set<String> lineKeysOf(DraftCheckResult objectionCheck) {
+        Set<String> out = new LinkedHashSet<>();
+        if (objectionCheck == null || objectionCheck.details() == null) return out;
+        if (objectionCheck.details().get("uncovered") instanceof List<?> l) {
+            for (Object o : l) {
+                if (o instanceof Map<?, ?> m && m.get(OBJ_LINE_KEYS) instanceof List<?> keys) {
+                    for (Object k : keys) if (k != null) out.add(k.toString());
+                }
+            }
+        }
+        return out;
     }
 
     /**
@@ -460,6 +635,9 @@ public class DraftCheckService {
     }
 
     /**
+     * Re-check of a draft made BEFORE phase A2 (its check context lists template citation names, not library entries);
+     * since phase A2 the pipeline uses {@link com.noticedesk.api.service.citations.DraftCitationReport#templateCheck}
+     * (stored one-time library results, no search) and the re-check only passes case law here.
      * Citations that came from filled templates (block): every one must be VERIFIED. NOT_CHECKED (no token, the
      * per-draft IndianKanoon call cap or the cost cap reached, an API error) counts as unverified and fails, and so do
      * VERIFIED_PARTIAL and NOT_FOUND (a template citation is never removed from CA text by code; the partner fixes it).

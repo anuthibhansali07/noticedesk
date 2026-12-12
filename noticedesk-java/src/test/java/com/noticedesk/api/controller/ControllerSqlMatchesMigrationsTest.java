@@ -84,6 +84,77 @@ class ControllerSqlMatchesMigrationsTest {
     }
 
     @Test
+    void theIssueMatchesInsertNamesOnlyMigratedColumns() {
+        // the columns the draft run writes per issue (V37 adds the detail columns)
+        for (String c : List.of("tenant_id", "notice_id", "draft_id", "issue_no", "kind", "status", "card_ids",
+                "alternate_card_ids", "notice_paras", "facts", "why", "not_this_if", "facts_to_confirm", "flags", "writer",
+                // V39 (phase A3): the card the matcher chose but was not shown
+                "rejected_card_id",
+                // V40: the proposed entry whose ready draft was refused, and why the issue has its status
+                "proposed_card_id", "status_reason",
+                // V43 (phase A4): an unsure issue's candidates and deciding facts, and the CA's choice
+                "candidates", "deciding_facts", "chosen_card_id", "chosen_by", "chosen_at", "chosen_note")) {
+            assertTrue(schema.hasColumn("issue_matches", c), "issue_matches." + c);
+        }
+        assertEquals(List.of(), schema.check(com.noticedesk.api.service.IssueMatchStore.INSERT_SQL));
+        assertEquals(List.of(), schema.check(com.noticedesk.api.service.IssueMatchStore.SELECT_FOR_DRAFT_SQL));
+        // a column no migration creates fails here, in the ordinary run, without a database
+        assertTrue(schema.check(com.noticedesk.api.service.IssueMatchStore.INSERT_SQL.replace("writer", "written_by"))
+                .contains("unknown column issue_matches.written_by (INSERT)"));
+        assertTrue(schema.check(com.noticedesk.api.service.IssueMatchStore.INSERT_SQL.replace("deciding_facts", "decisive_facts"))
+                .contains("unknown column issue_matches.decisive_facts (INSERT)"));
+    }
+
+    @Test
+    void theIssueChoiceSqlNamesOnlyMigratedColumns() {
+        // phase A4: POST /v1/drafts/{id}/issues/{issue_no}/choose reads the draft and the issue row and records the choice (V43)
+        for (String sql : List.of(com.noticedesk.api.service.IssueChoiceService.DRAFT_SQL,
+                com.noticedesk.api.service.IssueChoiceService.ISSUE_SQL,
+                com.noticedesk.api.service.IssueChoiceService.USER_SQL,
+                com.noticedesk.api.service.IssueChoiceService.CHOOSE_SQL)) {
+            assertEquals(List.of(), schema.check(sql), sql);
+        }
+        assertTrue(schema.check(com.noticedesk.api.service.IssueChoiceService.CHOOSE_SQL.replace("chosen_note", "choice_note"))
+                .contains("unknown column issue_matches.choice_note (UPDATE SET)"));
+    }
+
+    @Test
+    void theMatchingLogSqlNamesOnlyMigratedColumns() {
+        // V42 (phase A3): one matching log per draft run
+        for (String c : List.of("log_id", "tenant_id", "notice_id", "draft_id", "shortlist", "calls", "issues", "summary", "cost_inr",
+                "created_at")) {
+            assertTrue(schema.hasColumn("matching_logs", c), "matching_logs." + c);
+        }
+        assertEquals(List.of(), schema.check(com.noticedesk.api.service.MatchingLogStore.INSERT_SQL));
+        assertEquals(List.of(), schema.check(com.noticedesk.api.service.MatchingLogStore.SELECT_FOR_DRAFT_SQL));
+        assertTrue(schema.check(com.noticedesk.api.service.MatchingLogStore.INSERT_SQL.replace("summary", "summaries"))
+                .contains("unknown column matching_logs.summaries (INSERT)"));
+    }
+
+    @Test
+    void theLibraryCitationSqlNamesOnlyMigratedColumns() {
+        // V38: one verification record per distinct template citation (global catalogue, no tenant_id)
+        for (String c : List.of("citation_id", "template_id", "template_version", "card_id", "citation_text", "normalised_key",
+                "ref_class", "verify_marker", "status", "matched_title", "matched_court", "matched_date", "matched_url",
+                "matched_doc_id", "check_detail", "checked_at", "check_method", "search_count", "search_attempts", "manual_by",
+                "manual_at", "manual_source", "manual_note", "retired_at", "created_at", "updated_at")) {
+            assertTrue(schema.hasColumn("library_citations", c), "library_citations." + c);
+        }
+        assertFalse(schema.hasColumn("library_citations", "tenant_id"), "the library is global like reply_templates");
+        for (String sql : List.of(com.noticedesk.api.service.citations.JdbcLibraryCitationStore.INSERT_SQL,
+                com.noticedesk.api.service.citations.JdbcLibraryCitationStore.UPDATE_SQL,
+                com.noticedesk.api.service.citations.JdbcLibraryCitationStore.LIST_SQL,
+                com.noticedesk.api.service.citations.JdbcLibraryCitationStore.FOR_TEMPLATE_SQL,
+                com.noticedesk.api.service.citations.JdbcLibraryCitationStore.BY_KEY_SQL,
+                com.noticedesk.api.service.citations.JdbcLibraryCitationStore.BY_ID_SQL,
+                com.noticedesk.api.service.citations.JdbcLibraryCitationStore.TEMPLATES_SQL)) {
+            assertEquals(List.of(), schema.check(sql), sql);
+        }
+        assertTrue(schema.check(com.noticedesk.api.service.citations.JdbcLibraryCitationStore.INSERT_SQL.replace("manual_note", "manual_notes"))
+                .contains("unknown column library_citations.manual_notes (INSERT)"));
+    }
+
+    @Test
     void checkerAcceptsCorrectStatements() {
         assertEquals(List.of(), schema.check("""
                 SELECT d.draft_id, d.internal_partner_note, u.name AS generated_by_name
@@ -100,7 +171,13 @@ class ControllerSqlMatchesMigrationsTest {
             // every other controller the website calls (notices.issue / notices.assigned_to, missing before V33, and
             // a matters INSERT without the NOT NULL law made POST /v1/notices answer 500 on Postgres)
             "NoticeController.java", "RoutingController.java", "RegistrationController.java", "ClientController.java",
-            "SearchController.java", "SessionController.java", "TriageController.java"})
+            "SearchController.java", "SessionController.java", "TriageController.java",
+            // the issue_matches insert and the GET /v1/drafts/{id}/issues read (V23 + V37)
+            "../service/IssueMatchStore.java", "../service/V7DraftingPipelineService.java",
+            // the unsure-issue choice (V43)
+            "../service/IssueChoiceService.java",
+            // the citation library (V38)
+            "../service/citations/JdbcLibraryCitationStore.java"})
     void controllerSqlNamesOnlyMigratedColumns(String file) throws Exception {
         String source = Files.readString(CONTROLLERS.resolve(file));
         List<String> statements = MigrationSchema.sqlInJavaSource(source);
