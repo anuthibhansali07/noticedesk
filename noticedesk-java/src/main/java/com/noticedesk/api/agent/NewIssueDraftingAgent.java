@@ -113,6 +113,23 @@ public class NewIssueDraftingAgent {
             boolean highStakes,
             NoticeCallBudget budget
     ) {
+        return generateNewIssueDraft(issue, noticeInfo, fullOcrText, stageName, noticeId, highStakes, budget, null);
+    }
+
+    /**
+     * As above, with the reviewing partner's instructions (already anonymised with the notice) appended to the
+     * per-issue prompt, labelled as the partner's instructions; null or blank = none.
+     */
+    public NewIssueDraftingResult generateNewIssueDraft(
+            MatchedIssue issue,
+            MatchedNoticeInfo noticeInfo,
+            String fullOcrText,
+            String stageName,
+            UUID noticeId,
+            boolean highStakes,
+            NoticeCallBudget budget,
+            String partnerInstructions
+    ) {
         String agentKey = highStakes ? "high_stakes" : "new_issue";
         // high-stakes issues are written with this agent's prompt by the high-stakes model: log them as such
         String label = (highStakes ? "HighStakesDraftingAgent" : "NewIssueDraftingAgent") + " issue #" + issue.issueNo();
@@ -121,12 +138,13 @@ public class NewIssueDraftingAgent {
         String model = properties.getLlm() != null
                 ? properties.writerModel(agentKey, highStakes ? properties.getLlm().getModelHighStakes() : properties.getLlm().getModelNewIssue())
                 : null;
-        if (model == null || model.isBlank()) {
+        // the stub provider needs no model (canned answer, nothing billed)
+        boolean stub = "stub".equalsIgnoreCase(provider);
+        if (!stub && (model == null || model.isBlank())) {
             String env = highStakes ? "LLM_MODEL_HIGH_STAKES" : "LLM_MODEL_NEW_ISSUE";
             throw new IllegalStateException(env + " is not configured. Set environment variable " + env + ".");
         }
-
-        if ("stub".equalsIgnoreCase(provider) || llmFactory == null) {
+        if (stub || llmFactory == null) {
             log.info("{} running in stub mode", label);
             return stubResult(issue);
         }
@@ -149,6 +167,7 @@ public class NewIssueDraftingAgent {
             noticePrompt = "NOTICE CONTEXT:\n" + noticeContext;
             issuePrompt = "ISSUE TO ANSWER:\n" + issuePayload;
         }
+        issuePrompt = WriterCall.withPartnerInstructions(issuePrompt, partnerInstructions);
 
         try {
             LlmProvider llmProvider = llmFactory.getLlmForAgent(agentKey);
@@ -212,7 +231,7 @@ public class NewIssueDraftingAgent {
 
     private String loadPrompt() {
         try {
-            ClassPathResource res = new ClassPathResource("prompts/" + PROMPT_VERSION + ".md");
+            ClassPathResource res = new ClassPathResource("prompts/" + PROMPT_VERSION + ".md", NewIssueDraftingAgent.class.getClassLoader());
             try (InputStream is = res.getInputStream()) {
                 return new String(is.readAllBytes(), StandardCharsets.UTF_8);
             }

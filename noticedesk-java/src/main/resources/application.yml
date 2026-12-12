@@ -24,7 +24,6 @@ spring:
     enabled: true
     locations: classpath:db/migration
     baseline-on-migrate: true
-    repair-on-migrate: true
     url: ${FLYWAY_URL:${spring.datasource.url}}
     user: ${FLYWAY_USER:${spring.datasource.username}}
     password: ${FLYWAY_PASSWORD:${spring.datasource.password}}
@@ -222,10 +221,15 @@ noticedesk:
     models:
       # output-per-million applies to all output tokens, thinking included.
       # cache-write = 5-minute ephemeral cache write = 1.25x input.
+      # Anthropic prices last verified 2026-12-09 against the published price list
+      # https://platform.claude.com/docs/en/about-claude/pricing (claude-haiku-4-5, claude-opus-4-7, claude-sonnet-5-5,
+      # claude-opus-5-5, claude-haiku-5-5 checked and corrected there). The claude-3-* rows are no longer on that page
+      # and were left unchanged (unverified). The gemini row is the free tier (see below), not checked.
+      # cache hits on Sonnet 5.5 / Opus 5.5 are 0.05x input (price list footnote)
       "claude-sonnet-5-5":
         input-per-million: 2.00
         output-per-million: 10.00
-        cache-read-per-million: 0.20
+        cache-read-per-million: 0.10
         cache-write-per-million: 2.50
       "claude-3-5-sonnet-20241022":
         input-per-million: 3.0
@@ -238,15 +242,15 @@ noticedesk:
         cache-read-per-million: 0.08
         cache-write-per-million: 1.00
       "claude-haiku-4-5-20251001":
-        input-per-million: 0.80
-        output-per-million: 4.00
-        cache-read-per-million: 0.08
-        cache-write-per-million: 1.00
+        input-per-million: 1.00
+        output-per-million: 5.00
+        cache-read-per-million: 0.10
+        cache-write-per-million: 1.25
       "claude-opus-4-7":
-        input-per-million: 15.0
-        output-per-million: 75.0
-        cache-read-per-million: 1.50
-        cache-write-per-million: 18.75
+        input-per-million: 5.00
+        output-per-million: 25.00
+        cache-read-per-million: 0.50
+        cache-write-per-million: 6.25
       "claude-opus-5-5":
         input-per-million: 4.00
         output-per-million: 20.00
@@ -270,6 +274,12 @@ noticedesk:
         output-per-million: 75.0
         cache-read-per-million: 1.50
         cache-write-per-million: 18.75
+      # the stub AI provider (LLM_PROVIDER_PRIMARY=stub, the free rehearsal): canned answers, nothing billed
+      "stub-model":
+        input-per-million: 0.0
+        output-per-million: 0.0
+        cache-read-per-million: 0.0
+        cache-write-per-million: 0.0
       # the local OCR provider's engines (OCR_PROVIDER=local): nothing is sent anywhere, the "ocr" step costs 0
       "pdfbox":
         input-per-million: 0.0
@@ -282,10 +292,12 @@ noticedesk:
         cache-read-per-million: 0.0
         cache-write-per-million: 0.0
   ocr:
-    # stub | local | gemini | google_doc_ai | azure_doc_intel. "local" never uses the network: the PDF text layer through
-    # PDFBox, a scanned PDF through the system tesseract command (refused when tesseract is not installed). The PDF
-    # runner (V7PdfPipelineRunnerTest) reads OCR_PROVIDER (default local) instead and anonymises the text before any model.
-    provider-primary: ${OCR_PROVIDER_PRIMARY:stub}
+    # local (default) | gemini | stub. "local" never uses the network: the PDF text layer through PDFBox, a scanned PDF
+    # through the system tesseract command (refused when tesseract is not installed). "stub" returns canned text and is
+    # refused (upload and draft) whenever a real AI provider is configured. google_doc_ai / azure_doc_intel are not
+    # implemented: the upload's OCR fails with that reason (never a silent stub). The PDF runner
+    # (V7PdfPipelineRunnerTest) reads OCR_PROVIDER (default local) instead and anonymises the text before any model.
+    provider-primary: ${OCR_PROVIDER_PRIMARY:local}
     provider-fallback: ${OCR_PROVIDER_FALLBACK:}
     # OCR_PROVIDER_PRIMARY=gemini: the PDF / image is sent inline to this model (GEMINI_API_KEY). The default model is
     # the GEMINI_MODEL default, priced under noticedesk.pricing.models. PRIVACY: the original document cannot be
@@ -330,6 +342,9 @@ noticedesk:
     prompt-version: ${DOCUMENT_PARSING_PROMPT_VERSION:v1}
     max-tokens: ${DOCUMENT_PARSING_MAX_TOKENS:4096}
     temperature: ${DOCUMENT_PARSING_TEMPERATURE:0.0}
+    # Cap of the one parse call made when a notice is uploaded, in INR, checked against the call's worst case before
+    # it is made (the call is logged in api_usage_logs with step document_parsing). A refused call fails the parse.
+    max-cost-inr: ${DOCUMENT_PARSING_MAX_COST_INR:5}
     citation-provider: ${CITATION_PROVIDER:stub}
     indiankanoon-api-token: ${INDIANKANOON_API_TOKEN:}
   drafting:
@@ -337,8 +352,10 @@ noticedesk:
     # The website's draft button runs the v7 pipeline (anonymised full notice text, per-draft cost cap, stop on
     # failure). true = the old one-shot draft instead (no anonymisation, text cut at ocr-excerpt-chars); off by default.
     legacy-one-shot: ${DRAFTING_LEGACY_ONE_SHOT:false}
-    # Hard cap of one draft run in INR, checked before every model / IndianKanoon call; past it the draft is failed.
-    max-cost-inr-per-draft: ${DRAFTING_MAX_COST_INR_PER_DRAFT:25}
+    # Hard cap of one draft run in INR, checked before every model / IndianKanoon call against the call's worst case
+    # (its input plus max_tokens at the output price); a call that would pass it is refused and the draft is failed
+    # with the call, the amount spent so far and the cap in the reason. 60 = what one notice cost on the laptop runner.
+    max-cost-inr-per-draft: ${DRAFTING_MAX_COST_INR_PER_DRAFT:60}
     # Failed or unusable model calls in a row (an attempt and its retry) after which the draft run stops as failed.
     max-consecutive-failures: ${DRAFTING_MAX_CONSECUTIVE_FAILURES:2}
     ocr-excerpt-chars: ${DRAFTING_OCR_EXCERPT_CHARS:20000}

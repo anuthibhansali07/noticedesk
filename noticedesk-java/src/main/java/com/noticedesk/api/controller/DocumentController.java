@@ -53,6 +53,10 @@ public class DocumentController {
 
         String tenantId = TenantContextHolder.getTenantId();
 
+        // canned OCR text with a real model provider would be parsed (and later drafted) as if it were the notice
+        String stubOcr = ocrFactory.stubOcrRefusal();
+        if (stubOcr != null) throw new AppValidationException(stubOcr);
+
         long maxBytes = properties.getStorage().getMaxUploadBytes();
         if (file.getSize() > maxBytes) {
             throw new AppValidationException(
@@ -72,7 +76,7 @@ public class DocumentController {
 
         log.info("Document uploaded: inbox_id={} filename={} tenant={}", inboxId, filename, tenantId);
 
-        CompletableFuture.runAsync(() -> {
+        CompletableFuture.runAsync(withAppClassLoader(() -> {
             try {
                 TenantContextHolder.set(new AuthClaims(null, tenantId, null));
                 processOcrAndWorkflow(inboxId, tenantId, bytes, filename, contentType);
@@ -81,7 +85,7 @@ public class DocumentController {
             } finally {
                 TenantContextHolder.clear();
             }
-        });
+        }));
 
         return Map.of(
                 "inbox_id", inboxId,
@@ -90,6 +94,25 @@ public class DocumentController {
                 "file_hash", fileHash,
                 "file_size_bytes", file.getSize(),
                 "status", "uploaded");
+    }
+
+    /**
+     * {@code work} with the application's class loader as the thread's context class loader while it runs. The
+     * background OCR / parse runs on the common ForkJoin pool, whose threads use the system class loader: in the
+     * packaged jar that loader cannot see the application's classpath files (the parse prompt was "not found").
+     */
+    static Runnable withAppClassLoader(Runnable work) {
+        ClassLoader app = DocumentController.class.getClassLoader();
+        return () -> {
+            Thread t = Thread.currentThread();
+            ClassLoader before = t.getContextClassLoader();
+            t.setContextClassLoader(app);
+            try {
+                work.run();
+            } finally {
+                t.setContextClassLoader(before);
+            }
+        };
     }
 
     /**
@@ -188,6 +211,8 @@ public class DocumentController {
     public Map<String, Object> retryOcr(@PathVariable UUID id) {
         String tenantId = TenantContextHolder.getTenantId();
         String userId = TenantContextHolder.getUserId();
+        String stubOcr = ocrFactory.stubOcrRefusal();
+        if (stubOcr != null) throw new AppValidationException(stubOcr);
 
         // Committed before the background run starts, so the run sees the row as 'pending'.
         Map<String, Object> row = tx.execute(status -> resetOcrForRetry(tenantId, id));
@@ -199,7 +224,7 @@ public class DocumentController {
         auditService.emit(tenantId, userId, "ocr.retried", "documents_inbox", id.toString(),
                 null, Map.of("ocr_status", "pending"), null);
 
-        retryExecutor.execute(() -> {
+        retryExecutor.execute(withAppClassLoader(() -> {
             try {
                 TenantContextHolder.set(new AuthClaims(null, tenantId, null));
                 if (!claimPendingOcr(tenantId, id)) {
@@ -220,7 +245,7 @@ public class DocumentController {
             } finally {
                 TenantContextHolder.clear();
             }
-        });
+        }));
 
         log.info("OCR retry scheduled: inbox_id={} tenant={}", id, tenantId);
         Map<String, Object> out = new HashMap<>();
@@ -317,7 +342,8 @@ public class DocumentController {
                 """
                 SELECT di.inbox_id, di.original_filename, di.file_size_bytes, di.page_count,
                        di.mime_type, di.ocr_status, di.ocr_provider_used, di.ocr_error,
-                       di.ingest_channel, di.parse_status, di.routing_status,
+                       di.ingest_channel, di.parse_status, di.parse_attempts, di.parse_error,
+                       di.routing_status, di.routing_error,
                        di.routing_anomaly_details, di.parsed_to_notice_id,
                        c.legal_name AS matched_client_name,
                        CASE

@@ -117,12 +117,12 @@ public class TemplateVariableAgent {
         }
         String label = "TemplateVariableAgent (" + requests.size() + " issue(s))";
         String model = properties.getLlm() != null ? properties.getLlm().getModelPartialDrafting() : null;
-        if (model == null || model.isBlank()) {
+        String provider = properties.getLlm().getProviderPrimary();
+        boolean stub = "stub".equalsIgnoreCase(provider);
+        if (!stub && (model == null || model.isBlank())) {
             throw new IllegalStateException("LLM_MODEL_PARTIAL_DRAFTING is not configured. Set environment variable LLM_MODEL_PARTIAL_DRAFTING.");
         }
-
-        String provider = properties.getLlm().getProviderPrimary();
-        if ("stub".equalsIgnoreCase(provider) || llmFactory == null) {
+        if (stub || llmFactory == null) {
             log.info("{} running in stub mode: no variable values", label);
             List<String> all = new ArrayList<>();
             for (IssueVariableRequest r : requests) all.addAll(r.variableNames());
@@ -308,7 +308,7 @@ public class TemplateVariableAgent {
 
     private String loadPrompt() {
         try {
-            ClassPathResource res = new ClassPathResource("prompts/" + PROMPT_VERSION + ".md");
+            ClassPathResource res = new ClassPathResource("prompts/" + PROMPT_VERSION + ".md", TemplateVariableAgent.class.getClassLoader());
             try (InputStream is = res.getInputStream()) {
                 return new String(is.readAllBytes(), StandardCharsets.UTF_8);
             }

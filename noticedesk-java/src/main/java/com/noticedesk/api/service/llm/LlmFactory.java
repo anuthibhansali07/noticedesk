@@ -41,17 +41,40 @@ public class LlmFactory {
      */
     public LlmProvider getLlmForAgent(String agentName) {
         String providerName = properties.getLlm().providerForAgent(agentName);
-        if ("matching".equals(agentName)) {
+        if ("matching".equals(agentName) && !"stub".equals(providerName)) {
             String matchingModel = properties.getLlm().getModelMatching();
             if (matchingModel == null || matchingModel.isBlank()) {
                 throw new LlmException("LLM_MODEL_MATCHING environment variable or noticedesk.llm.model-matching property is empty");
             }
         }
+        String writerSetting = writerModelSetting(agentName);
+        if (writerSetting != null && providerName != null && !"stub".equals(providerName) && !"gemini".equals(providerName)) {
+            String configured = switch (agentName) {
+                case "new_issue" -> properties.getLlm().getModelNewIssue();
+                case "high_stakes" -> properties.getLlm().getModelHighStakes();
+                default -> properties.getLlm().getModelPartialDrafting();
+            };
+            if (configured == null || configured.isBlank()) {
+                // never a silent fall-back to ANTHROPIC_MODEL for a v7 writer
+                throw new LlmException(writerSetting + " environment variable is empty: the " + agentName
+                        + " writer has no model; no call was made");
+            }
+        }
         String model = properties.modelForAgent(agentName, providerName);
-        if ("matching".equals(agentName) && (model == null || model.isBlank())) {
+        if ("matching".equals(agentName) && !"stub".equals(providerName) && (model == null || model.isBlank())) {
             throw new LlmException("LLM_MODEL_MATCHING environment variable or noticedesk.llm.model-matching property is empty");
         }
         return getOrCreate(providerName, model);
+    }
+
+    /** The setting that names a v7 writer's model, or null for any other agent. */
+    static String writerModelSetting(String agentName) {
+        return switch (agentName != null ? agentName : "") {
+            case "partial_drafting", AppProperties.Llm.TEMPLATE_VARIABLES -> "LLM_MODEL_PARTIAL_DRAFTING";
+            case "new_issue" -> "LLM_MODEL_NEW_ISSUE";
+            case "high_stakes" -> "LLM_MODEL_HIGH_STAKES";
+            default -> null;
+        };
     }
 
     /**
@@ -117,7 +140,7 @@ public class LlmFactory {
         if (provider == null || provider instanceof PrivacyGuardedLlmProvider) return provider;
         DraftRunContext run = DraftRunContext.current();
         if (run != null && run.privacy() != null) return new PrivacyGuardedLlmProvider(provider, run.privacy());
-        if (onWebRequest() && !(provider instanceof StubLlmProvider)) {
+        if ((onWebRequest() || onPrivacyStrictThread()) && !(provider instanceof StubLlmProvider)) {
             return PrivacyGuardedLlmProvider.refusingUnscoped(provider);
         }
         return provider;
@@ -126,6 +149,31 @@ public class LlmFactory {
     /** True on a thread serving a website request (Spring binds the request attributes to it). */
     static boolean onWebRequest() {
         return org.springframework.web.context.request.RequestContextHolder.getRequestAttributes() != null;
+    }
+
+    private static final ThreadLocal<Boolean> PRIVACY_STRICT = new ThreadLocal<>();
+
+    /**
+     * True on a thread doing website work off the request thread (the background draft run): there, as on a request
+     * thread, a model call with no privacy scope open is refused.
+     */
+    public static boolean onPrivacyStrictThread() {
+        return Boolean.TRUE.equals(PRIVACY_STRICT.get());
+    }
+
+    /**
+     * Runs {@code work} with this thread marked privacy-strict (see {@link #guarded}); the mark is removed afterwards.
+     * The background draft executor wraps every task in this.
+     */
+    public static void runPrivacyStrict(Runnable work) {
+        Boolean before = PRIVACY_STRICT.get();
+        PRIVACY_STRICT.set(Boolean.TRUE);
+        try {
+            work.run();
+        } finally {
+            if (before == null) PRIVACY_STRICT.remove();
+            else PRIVACY_STRICT.set(before);
+        }
     }
 
     /** Builds the provider client; tests override it with a fake (the guard wrapping above still applies). */

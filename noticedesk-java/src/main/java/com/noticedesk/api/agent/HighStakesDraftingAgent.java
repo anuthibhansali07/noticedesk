@@ -104,13 +104,13 @@ public class HighStakesDraftingAgent {
             NoticeCallBudget budget
     ) {
         String model = properties.getLlm() != null ? properties.writerModel("high_stakes", properties.getLlm().getModelHighStakes()) : null;
-        if (model == null || model.isBlank()) {
+        // LLM_PROVIDER_HIGH_STAKES when set, else the primary provider; the stub needs no model
+        String provider = properties.getLlm().providerForAgent("high_stakes");
+        boolean stub = "stub".equalsIgnoreCase(provider);
+        if (!stub && (model == null || model.isBlank())) {
             throw new IllegalStateException("LLM_MODEL_HIGH_STAKES is not configured. Set environment variable LLM_MODEL_HIGH_STAKES.");
         }
-
-        // LLM_PROVIDER_HIGH_STAKES when set, else the primary provider
-        String provider = properties.getLlm().providerForAgent("high_stakes");
-        if ("stub".equalsIgnoreCase(provider) || llmFactory == null) {
+        if (stub || llmFactory == null) {
             log.info("HighStakesDraftingAgent running in stub mode");
             return stubResult();
         }
@@ -129,7 +129,8 @@ public class HighStakesDraftingAgent {
         }
 
         try {
-            String userPrompt = objectMapper.writeValueAsString(payload);
+            String userPrompt = WriterCall.withPartnerInstructions(objectMapper.writeValueAsString(payload),
+                    input != null ? input.partnerInstructions() : null);
             LlmProvider llmProvider = llmFactory.getLlmForAgent("high_stakes");
             // a second failure keeps the code-built sections 01/03
             return WriterCall.run(llmProvider, apiUsageLogService, properties, "high_stakes",
@@ -175,7 +176,7 @@ public class HighStakesDraftingAgent {
 
     private String loadPrompt() {
         try {
-            ClassPathResource res = new ClassPathResource("prompts/" + PROMPT_VERSION + ".md");
+            ClassPathResource res = new ClassPathResource("prompts/" + PROMPT_VERSION + ".md", HighStakesDraftingAgent.class.getClassLoader());
             try (InputStream is = res.getInputStream()) {
                 return new String(is.readAllBytes(), StandardCharsets.UTF_8);
             }

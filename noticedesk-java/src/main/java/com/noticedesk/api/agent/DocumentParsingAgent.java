@@ -15,6 +15,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import com.noticedesk.api.service.llm.ApiUsageLogService;
+import com.noticedesk.api.service.llm.LlmFatalException;
+import com.noticedesk.api.service.llm.NoticeCallBudget;
+import java.math.BigDecimal;
+import java.util.UUID;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -55,9 +60,24 @@ public class DocumentParsingAgent {
      * stored, so routing sees the real GSTIN / PAN / name. A placeholder left after restoring fails the parse.
      */
     public ParsedDocument parseDocument(ParseInput input) {
+        return parseDocument(input, null);
+    }
+
+    /** Usage log of the parse call (api_usage_logs, step {@value #USAGE_STEP}); absent in narrow unit tests. */
+    private ApiUsageLogService usage;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setUsage(ApiUsageLogService usage) {
+        this.usage = usage;
+    }
+
+    public static final String USAGE_STEP = "document_parsing";
+
+    /** As {@link #parseDocument(ParseInput)}; {@code tenantId} stamps the call's usage row. */
+    public ParsedDocument parseDocument(ParseInput input, UUID tenantId) {
         Masked masked = mask(input);
         log.info("document_parsing inbox_id={} {}", input.inboxId(), masked.notice().privacyLine());
-        try (DraftRunContext ignored = DraftRunContext.openPrivacyScope(null, masked.notice().privacy())) {
+        try (DraftRunContext ignored = DraftRunContext.openPrivacyScope(tenantId, masked.notice().privacy())) {
             LlmProvider primary = llmFactory.getLlmForAgent("parsing");
             try {
                 return callProvider(primary, masked);
@@ -85,9 +105,18 @@ public class DocumentParsingAgent {
         String text = n.text();
         int at = text.lastIndexOf(FILENAME_MARKER);
         String maskedOcr = at >= 0 ? text.substring(0, at) : text;
-        String maskedFilename = at >= 0 ? text.substring(at + FILENAME_MARKER.length()) : "document";
-        return new Masked(new ParseInput(input.inboxId(), maskedFilename, input.ingestChannel(), maskedOcr,
+        // the file name is never sent, masked or not: a firm's file names often carry the client's name in a form the
+        // anonymiser does not recognise. The model gets a neutral name with the original extension only.
+        return new Masked(new ParseInput(input.inboxId(), neutralFilename(filename), input.ingestChannel(), maskedOcr,
                 input.ocrProvider(), input.pageCount()), n);
+    }
+
+    /** "notice" plus the original extension (letters / digits, up to 5), e.g. notice.pdf. */
+    static String neutralFilename(String filename) {
+        String f = filename != null ? filename.strip() : "";
+        int dot = f.lastIndexOf('.');
+        String ext = dot >= 0 ? f.substring(dot + 1).toLowerCase(java.util.Locale.ROOT) : "";
+        return ext.matches("[a-z0-9]{1,5}") ? "notice." + ext : "notice";
     }
 
     @SuppressWarnings("unchecked")
@@ -104,8 +133,22 @@ public class DocumentParsingAgent {
                 .replace("{page_count}", input.pageCount() != null ? String.valueOf(input.pageCount()) : "unknown")
                 .replace("{ocr_text}", input.ocrText());
 
+        // the upload's own small cap, checked against the call's worst case before it is made
+        if (usage != null && !"stub".equals(provider.getName()) && cfg.getMaxCostInr() > 0) {
+            NoticeCallBudget cap = new NoticeCallBudget(Integer.MAX_VALUE, BigDecimal.valueOf(cfg.getMaxCostInr()), usage);
+            String refusal = cap.refusalReason(USAGE_STEP, provider.getModel(), (long) system.length() + user.length(),
+                    cfg.getMaxTokens());
+            if (refusal != null) {
+                throw new LlmFatalException("the parse call was not made: " + refusal + " (DOCUMENT_PARSING_MAX_COST_INR)");
+            }
+        }
         LlmResponse response = provider.generateText(system, user,
                 cfg.getMaxTokens(), cfg.getTemperature());
+        // billed whether or not the answer is usable: logged with its cost before it is read
+        if (usage != null && !"stub".equals(provider.getName())) {
+            DraftRunContext ctx = DraftRunContext.current();
+            usage.logCall(response, provider.getModel(), USAGE_STEP, 1, ctx != null ? ctx.tenantId() : null, null);
+        }
         String raw = stripCodeFence(response.content());
         Map<String, Object> parsed;
         try {
@@ -304,7 +347,7 @@ public class DocumentParsingAgent {
     private String[] loadPrompt(String version) {
         String path = "prompts/document_parsing_" + version + ".md";
         try {
-            String text = new ClassPathResource(path)
+            String text = new ClassPathResource(path, DocumentParsingAgent.class.getClassLoader())
                     .getContentAsString(StandardCharsets.UTF_8);
             String system = extractBlock(text, "## System prompt");
             String user = extractBlock(text, "## User prompt template");
